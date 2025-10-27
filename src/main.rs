@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let accounts_to_watch = vec![HOME.to_string(), DEV_LIST.to_string()];
 
-    println!("Subscribing to accounts: {:?}", accounts_to_watch);
+    println!("Subscribing to accounts: {accounts_to_watch:?}");
 
     let config = LaserstreamConfig::new(
         "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
@@ -85,13 +85,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!();
                         }
                         other => {
-                            println!("Received other update type: {:?}", other);
+                            println!("Received other update type: {other:?}");
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!("Stream error: {}", e);
+                eprintln!("Stream error: {e}");
             }
         }
     }

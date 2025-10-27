@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fs, io::Write, sync::Arc};
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use futures::future;
 use rand::Rng;
 use solana_rpc_client::rpc_client::RpcClient;
@@ -71,7 +71,7 @@ async fn fetch_random_accounts(
     let system_program_id = system_program::id();
 
     let current_slot = client.get_slot()?;
-    println!("Current slot: {}, scanning recent blocks...", current_slot);
+    println!("Current slot: {current_slot}, scanning recent blocks...");
 
     let config = RpcBlockConfig {
         encoding: Some(UiTransactionEncoding::Base64),
@@ -84,7 +84,7 @@ async fn fetch_random_accounts(
     let mut rng = rand::thread_rng();
     let mut slots_to_fetch = HashSet::new();
     let min_slot = current_slot.saturating_sub(500_000);
-    while slots_to_fetch.len() < 10_000 {
+    while slots_to_fetch.len() < 1_000 {
         let random_slot = rng.gen_range(min_slot..=current_slot);
         slots_to_fetch.insert(random_slot);
     }
@@ -100,7 +100,7 @@ async fn fetch_random_accounts(
     let mut futures = Vec::new();
     for slot in slots_to_fetch {
         let client_clone = Arc::clone(&client);
-        let config_clone = config.clone();
+        let config_clone = config;
         let future = tokio::task::spawn_blocking(move || {
             client_clone.get_block_with_config(slot, config_clone)
         });
@@ -109,12 +109,14 @@ async fn fetch_random_accounts(
 
     let results = future::join_all(futures).await;
 
-    for result in results {
-        if let Ok(Ok(block)) = result {
-            process_block(block, &mut candidate_accounts, &system_program_id);
-            if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
-                break;
-            }
+    for block in results
+        .into_iter()
+        .filter_map(|r| r.ok())
+        .filter_map(|r| r.ok())
+    {
+        process_block(block, &mut candidate_accounts, &system_program_id);
+        if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
+            break;
         }
     }
 
@@ -145,7 +147,7 @@ async fn fetch_random_accounts(
 fn find_next_filename(base_dir: &str) -> String {
     let mut counter = 1;
     loop {
-        let filename = format!("{}/{:02}_accounts.txt", base_dir, counter);
+        let filename = format!("{base_dir}/{counter:02}_accounts.txt");
         if !std::path::Path::new(&filename).exists() {
             return filename;
         }
@@ -158,12 +160,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = std::env::var("HELIUS_API_KEY")
         .expect("HELIUS_API_KEY environment variable must be set");
 
-    let rpc_url = format!("{}/?api-key={}", HELIUS_DEVNET_URL, api_key);
+    let rpc_url = format!("{HELIUS_DEVNET_URL}/?api-key={api_key}");
     let client = Arc::new(RpcClient::new(rpc_url));
 
     println!(
-        "Fetching {} random system program accounts from devnet...",
-        TARGET_ACCOUNTS
+        "Fetching {TARGET_ACCOUNTS} random system program accounts from devnet..."
     );
 
     let accounts = fetch_random_accounts(client, TARGET_ACCOUNTS).await?;
@@ -173,7 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut file = fs::File::create(&output_file)?;
     for account in &accounts {
-        writeln!(file, "{}", account)?;
+        writeln!(file, "{account}")?;
     }
 
     println!(

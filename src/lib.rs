@@ -13,7 +13,7 @@ pub async fn run_subscription_multi_stream(
     api_key: String,
     accounts_to_watch: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Subscribing to accounts: {:?}", accounts_to_watch);
+    println!("Subscribing to accounts: {accounts_to_watch:?}");
 
     let config = LaserstreamConfig::new(
         "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
@@ -44,13 +44,13 @@ pub async fn run_subscription_multi_stream(
                             handle_account_update(account_update);
                         }
                         other => {
-                            println!("Received other update type: {:?}", other);
+                            println!("Received other update type: {other:?}");
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!("Stream error: {}", e);
+                eprintln!("Stream error: {e}");
             }
         }
     }

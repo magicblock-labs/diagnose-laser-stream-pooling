@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("HELIUS_API_KEY env var not set");
     let rpc_url = "https://api.devnet.solana.com";
 
-    println!("Reading pubkeys from {}", ACCOUNTS_FILE);
+    println!("Reading pubkeys from {ACCOUNTS_FILE}");
     let all_pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
     println!("Read {} pubkeys", all_pubkeys.len());
 
@@ -50,10 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut request = SubscribeRequest::default();
 
-    println!(
-        "\n=== Phase 1: Subscribe to first {} accounts ===",
-        BATCH_SIZE
-    );
+    println!("\n=== Phase 1: Subscribe to first {BATCH_SIZE} accounts ===");
     add_subscriptions(&mut request, &first_batch);
 
     let (stream, stream_handle) = subscribe(config, request);
@@ -110,16 +107,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Stream error: {}", e);
+                    eprintln!("Stream error: {e}");
                 }
             }
         }
     });
 
-    println!(
-        "\n=== Sending transactions to first {} accounts ===",
-        BATCH_SIZE
-    );
+    println!("\n=== Sending transactions to first {BATCH_SIZE} accounts ===");
     send_transactions_to_accounts(rpc_url, &first_batch).await?;
 
     println!(
@@ -128,12 +122,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     wait_for_updates(&updated_accounts, BATCH_SIZE)?;
 
-    println!("\n✅ Phase 1 complete! All {} accounts updated", BATCH_SIZE);
+    println!("\n✅ Phase 1 complete! All {BATCH_SIZE} accounts updated");
 
-    println!(
-        "\n=== Phase 2: Adding {} more subscriptions ===",
-        BATCH_SIZE
-    );
+    println!("\n=== Phase 2: Adding {BATCH_SIZE} more subscriptions ===");
     add_subscriptions_to_stream(&stream_handle, &second_batch).await?;
 
     subscribed_accounts
@@ -142,10 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .extend(second_batch.iter());
     updated_accounts.lock().unwrap().clear();
 
-    println!(
-        "\n=== Sending transactions to all {} accounts ===",
-        TOTAL_ACCOUNTS
-    );
+    println!("\n=== Sending transactions to all {TOTAL_ACCOUNTS} accounts ===");
     send_transactions_to_accounts(rpc_url, &all_pubkeys).await?;
 
     println!(
@@ -154,10 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     wait_for_updates(&updated_accounts, TOTAL_ACCOUNTS)?;
 
-    println!(
-        "\n✅ Phase 2 complete! All {} accounts updated",
-        TOTAL_ACCOUNTS
-    );
+    println!("\n✅ Phase 2 complete! All {TOTAL_ACCOUNTS} accounts updated");
     println!("\n🎉 Test passed!");
 
     update_task.abort();
@@ -183,7 +168,7 @@ fn add_subscriptions(request: &mut SubscribeRequest, pubkeys: &[Pubkey]) {
 
     for pubkey in pubkeys {
         accounts_map.insert(
-            format!("account_{}", pubkey),
+            format!("account_{pubkey}"),
             SubscribeRequestFilterAccounts {
                 account: vec![pubkey.to_string()],
                 ..Default::default()
@@ -202,7 +187,7 @@ async fn add_subscriptions_to_stream(
 
     for pubkey in pubkeys {
         accounts_map.insert(
-            format!("account_{}", pubkey),
+            format!("account_{pubkey}"),
             SubscribeRequestFilterAccounts {
                 account: vec![pubkey.to_string()],
                 ..Default::default()
@@ -224,26 +209,27 @@ async fn send_transactions_to_accounts(
     rpc_url: &str,
     pubkeys: &[Pubkey],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let rpc_client = RpcClient::new_with_commitment(
+    let rpc_client = Arc::new(RpcClient::new_with_commitment(
         rpc_url.to_string(),
         CommitmentConfig::confirmed(),
-    );
+    ));
 
     let payer_keypair = load_or_create_keypair()?;
     println!("Using payer: {}", payer_keypair.pubkey());
 
     let balance = rpc_client.get_balance(&payer_keypair.pubkey())?;
-    println!("Payer balance: {} lamports", balance);
+    println!("Payer balance: {balance} lamports");
 
     let chunks: Vec<_> = pubkeys.chunks(TRANSFERS_PER_TX).collect();
     let total_txs = chunks.len();
 
     println!(
-        "Sending {} transactions with up to {} transfers each",
-        total_txs, TRANSFERS_PER_TX
+        "Sending {total_txs} transactions with up to {TRANSFERS_PER_TX} transfers each"
     );
 
-    for (i, chunk) in chunks.iter().enumerate() {
+    // Build all unsigned transactions
+    let mut transactions = Vec::with_capacity(total_txs);
+    for chunk in chunks.iter() {
         let mut instructions = Vec::new();
 
         for pubkey in chunk.iter() {
@@ -260,32 +246,90 @@ async fn send_transactions_to_accounts(
             instructions.push(transfer_ix);
         }
 
-        let recent_blockhash = rpc_client.get_latest_blockhash()?;
-        let mut transaction = Transaction::new_with_payer(
+        let transaction = Transaction::new_with_payer(
             &instructions,
             Some(&payer_keypair.pubkey()),
         );
-        transaction.sign(&[&payer_keypair], recent_blockhash);
+        transactions.push(transaction);
+    }
 
-        match rpc_client.send_and_confirm_transaction(&transaction) {
-            Ok(sig) => {
-                if (i + 1) % 100 == 0 || i == total_txs - 1 {
-                    println!(
-                        "Sent {}/{} transactions (sig: {})",
-                        i + 1,
-                        total_txs,
-                        sig
-                    );
+    // Send transactions in parallel chunks of 100
+    const PARALLEL_CHUNK_SIZE: usize = 100;
+    for (chunk_idx, tx_chunk) in
+        transactions.chunks_mut(PARALLEL_CHUNK_SIZE).enumerate()
+    {
+        let start_tx = chunk_idx * PARALLEL_CHUNK_SIZE;
+        println!(
+            "Sending parallel chunk {}/{} (txs {}-{})",
+            chunk_idx + 1,
+            total_txs.div_ceil(PARALLEL_CHUNK_SIZE),
+            start_tx + 1,
+            (start_tx + tx_chunk.len()).min(total_txs)
+        );
+
+        // Get fresh blockhash for this chunk
+        let recent_blockhash = rpc_client.get_latest_blockhash()?;
+
+        // Sign transactions in this chunk
+        for tx in tx_chunk.iter_mut() {
+            tx.sign(&[&payer_keypair], recent_blockhash);
+        }
+
+        let futures: Vec<_> = tx_chunk
+            .iter()
+            .enumerate()
+            .map(|(i, tx)| {
+                let rpc_client = Arc::clone(&rpc_client);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    match tokio::task::spawn_blocking(move || {
+                        rpc_client.send_and_confirm_transaction(&tx)
+                    })
+                    .await
+                    {
+                        Ok(send_result) => match send_result {
+                            Ok(sig) => Ok((start_tx + i, sig)),
+                            Err(e) => Err((
+                                start_tx + i,
+                                Box::new(e)
+                                    as Box<dyn std::error::Error + Send>,
+                            )),
+                        },
+                        Err(join_err) => Err((
+                            start_tx + i,
+                            Box::new(join_err)
+                                as Box<dyn std::error::Error + Send>,
+                        )),
+                    }
+                })
+            })
+            .collect();
+
+        let results = futures::future::join_all(futures).await;
+
+        for result in results {
+            match result {
+                Ok(Ok((idx, sig))) => {
+                    if (idx + 1) % 100 == 0 || idx == total_txs - 1 {
+                        println!(
+                            "Sent {}/{} transactions (sig: {})",
+                            idx + 1,
+                            total_txs,
+                            sig
+                        );
+                    }
+                }
+                Ok(Err((idx, e))) => {
+                    eprintln!("Transaction {idx} failed: {e}");
+                }
+                Err(e) => {
+                    eprintln!("Spawn error: {e}");
                 }
             }
-            Err(e) => {
-                eprintln!("Transaction {} failed: {}", i, e);
-            }
         }
 
-        if (i + 1) % 10 == 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        // Small delay between chunks to avoid overwhelming the RPC
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     println!("All transactions sent");
@@ -319,7 +363,7 @@ fn wait_for_updates(
                 updated.len(),
                 expected_count
             );
-            eprintln!("Missing {} account updates", missing_count);
+            eprintln!("Missing {missing_count} account updates");
 
             return Err(format!(
                 "Timeout waiting for account updates. Expected {}, got {}",
