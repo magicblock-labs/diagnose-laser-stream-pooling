@@ -1,0 +1,14 @@
+[package]
+name = "laser-test"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "multi_stream"
+path = "bin/multi_stream.rs"
+
+[dependencies]
+helius-laserstream = { path = "../../wizard/laserstream-sdk/rust" }
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+solana-pubkey = "3.0.0"
