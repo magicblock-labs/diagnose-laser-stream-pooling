@@ -1,14 +1,16 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use std::{collections::HashSet, fs, io::Write};
+
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::config::RpcBlockConfig;
-use solana_sdk::commitment_config::CommitmentConfig;
-use solana_sdk::pubkey::Pubkey;
-use solana_sdk::transaction::Transaction;
+use solana_sdk::{
+    commitment_config::CommitmentConfig, pubkey::Pubkey,
+    transaction::Transaction,
+};
 use solana_sdk_ids::system_program;
-use solana_transaction_status::{EncodedTransaction, TransactionDetails, UiTransactionEncoding};
-use std::collections::HashSet;
-use std::fs;
-use std::io::Write;
+use solana_transaction_status::{
+    EncodedTransaction, TransactionDetails, UiTransactionEncoding,
+};
 
 const HELIUS_DEVNET_URL: &str = "https://devnet.helius-rpc.com";
 const TARGET_ACCOUNTS: usize = 10_000;
@@ -32,7 +34,9 @@ fn fetch_random_accounts(
     };
 
     let mut slot = current_slot;
-    while candidate_accounts.len() < count && slot > current_slot.saturating_sub(10000) {
+    while candidate_accounts.len() < count
+        && slot > current_slot.saturating_sub(10000)
+    {
         if slot % 100 == 0 {
             println!(
                 "Progress: {} candidate accounts found, scanning slot {}",
@@ -45,11 +49,17 @@ fn fetch_random_accounts(
         if let Ok(block) = block_result {
             if let Some(transactions) = block.transactions {
                 for tx in transactions {
-                    if let EncodedTransaction::Binary(tx_data, _encoding) = tx.transaction {
-                        if let Ok(tx_bytes) = BASE64.decode(tx_data.as_bytes()) {
-                            if let Ok(transaction) = bincode::deserialize::<Transaction>(&tx_bytes)
+                    if let EncodedTransaction::Binary(tx_data, _encoding) =
+                        tx.transaction
+                    {
+                        if let Ok(tx_bytes) = BASE64.decode(tx_data.as_bytes())
+                        {
+                            if let Ok(transaction) =
+                                bincode::deserialize::<Transaction>(&tx_bytes)
                             {
-                                for account_key in &transaction.message.account_keys {
+                                for account_key in
+                                    &transaction.message.account_keys
+                                {
                                     if *account_key != system_program_id {
                                         candidate_accounts.insert(*account_key);
                                         if candidate_accounts.len() >= count {
@@ -106,8 +116,8 @@ fn find_next_filename(base_dir: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key =
-        std::env::var("HELIUS_API_KEY").expect("HELIUS_API_KEY environment variable must be set");
+    let api_key = std::env::var("HELIUS_API_KEY")
+        .expect("HELIUS_API_KEY environment variable must be set");
 
     let rpc_url = format!("{}/?api-key={}", HELIUS_DEVNET_URL, api_key);
     let client = RpcClient::new(rpc_url);

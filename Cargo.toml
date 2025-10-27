@@ -11,6 +11,10 @@ path = "bin/multi_stream.rs"
 name = "devnet_pubkeys"
 path = "bin/devnet_pubkeys.rs"
 
+[[bin]]
+name = "single_stream_multi_subscription"
+path = "bin/single_stream_multi_subscription.rs"
+
 [dependencies]
 helius-laserstream = { path = "../../wizard/laserstream-sdk/rust" }
 tokio = { version = "1", features = ["full"] }

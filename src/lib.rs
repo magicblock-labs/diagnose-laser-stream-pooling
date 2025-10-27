@@ -1,7 +1,8 @@
 use futures::StreamExt;
 use helius_laserstream::{
+    LaserstreamConfig,
     grpc::{SubscribeRequest, SubscribeRequestFilterAccounts},
-    subscribe, LaserstreamConfig,
+    subscribe,
 };
 use solana_pubkey::Pubkey;
 
@@ -57,13 +58,19 @@ pub async fn run_subscription_multi_stream(
     Ok(())
 }
 
-pub fn handle_account_update(account_update: &helius_laserstream::grpc::SubscribeUpdateAccount) {
+pub fn handle_account_update(
+    account_update: &helius_laserstream::grpc::SubscribeUpdateAccount,
+) {
     println!("--- Account update @ slot {} ---", account_update.slot);
     println!("is_startup: {}", account_update.is_startup);
     match &account_update.account {
         Some(acc_info) => {
-            let pubkey = Pubkey::new_from_array(acc_info.pubkey.as_slice().try_into().unwrap());
-            let owner = Pubkey::new_from_array(acc_info.owner.as_slice().try_into().unwrap());
+            let pubkey = Pubkey::new_from_array(
+                acc_info.pubkey.as_slice().try_into().unwrap(),
+            );
+            let owner = Pubkey::new_from_array(
+                acc_info.owner.as_slice().try_into().unwrap(),
+            );
             println!(
                 "Account exists: pubkey={} owner={}, lamports={}, data_len={}",
                 pubkey,

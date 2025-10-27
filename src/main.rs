@@ -1,7 +1,8 @@
 use futures::StreamExt;
 use helius_laserstream::{
+    LaserstreamConfig,
     grpc::{SubscribeRequest, SubscribeRequestFilterAccounts},
-    subscribe, LaserstreamConfig,
+    subscribe,
 };
 use solana_pubkey::Pubkey;
 
@@ -10,7 +11,8 @@ const DEV_LIST: &str = "83UBXmTNMXG2PEUAUtMtbeSqvAhMWgPPKFCeEoFTRF1Y";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key = std::env::var("HELIUS_API_KEY").expect("HELIUS_API_KEY env var not set");
+    let api_key = std::env::var("HELIUS_API_KEY")
+        .expect("HELIUS_API_KEY env var not set");
 
     let accounts_to_watch = vec![HOME.to_string(), DEV_LIST.to_string()];
 
@@ -42,15 +44,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     use helius_laserstream::grpc::subscribe_update::UpdateOneof;
                     match update_oneof {
                         UpdateOneof::Account(account_update) => {
-                            println!("--- Account update @ slot {} ---", account_update.slot);
-                            println!("is_startup: {}", account_update.is_startup);
+                            println!(
+                                "--- Account update @ slot {} ---",
+                                account_update.slot
+                            );
+                            println!(
+                                "is_startup: {}",
+                                account_update.is_startup
+                            );
                             match &account_update.account {
                                 Some(acc_info) => {
                                     let pubkey = Pubkey::new_from_array(
-                                        acc_info.pubkey.as_slice().try_into().unwrap(),
+                                        acc_info
+                                            .pubkey
+                                            .as_slice()
+                                            .try_into()
+                                            .unwrap(),
                                     );
                                     let owner = Pubkey::new_from_array(
-                                        acc_info.owner.as_slice().try_into().unwrap(),
+                                        acc_info
+                                            .owner
+                                            .as_slice()
+                                            .try_into()
+                                            .unwrap(),
                                     );
                                     println!(
                                         "Account exists: pubkey={} owner={}, lamports={}, data_len={}",
@@ -61,7 +77,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                 }
                                 None => {
-                                    println!("Account field is None → possibly deleted or missing");
+                                    println!(
+                                        "Account field is None → possibly deleted or missing"
+                                    );
                                 }
                             }
                             println!();
