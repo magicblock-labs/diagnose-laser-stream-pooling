@@ -24,7 +24,7 @@ use solana_sdk::{
 };
 use solana_sdk_ids::system_program;
 
-const DIVIDER: usize = 1_000;
+const DIVIDER: usize = 100;
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
 const BATCH_SIZE: usize = 5_000 / DIVIDER;
 const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
@@ -111,23 +111,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n✅ Phase 1 complete! All {BATCH_SIZE} accounts updated");
 
     println!("\n=== Phase 2: Adding {BATCH_SIZE} more subscriptions ===");
-    add_subscriptions_to_stream(&stream_handle, &second_batch).await?;
-
     subscribed_accounts
         .lock()
         .unwrap()
         .extend(second_batch.iter());
+
+    let all_subscribed: Vec<Pubkey> = subscribed_accounts
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect();
+
+    let mut request = SubscribeRequest::default();
+    add_subscriptions(&mut request, &all_subscribed);
+    stream_handle.write(request).await?;
     updated_accounts.lock().unwrap().clear();
     updated_count.store(0, Ordering::Relaxed);
 
-    println!("\n=== Sending transactions to all {TOTAL_ACCOUNTS} accounts ===");
-    send_transactions_to_accounts(rpc_url, &all_pubkeys).await?;
+    let subscribed_pubkeys: Vec<Pubkey> = {
+        let mut combined = first_batch.clone();
+        combined.extend(second_batch.iter());
+        combined
+    };
+
+    println!(
+        "\n=== Sending transactions to {} subscribed accounts ===",
+        subscribed_pubkeys.len()
+    );
+    send_transactions_to_accounts(rpc_url, &subscribed_pubkeys).await?;
 
     println!(
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
-    wait_for_updates(&updated_accounts, &all_pubkeys, &batch_map)?;
+    wait_for_updates(&updated_accounts, &subscribed_pubkeys, &batch_map)?;
 
     println!("\n✅ Phase 2 complete! All {TOTAL_ACCOUNTS} accounts updated");
     println!("\n🎉 Test passed!");
@@ -151,10 +169,8 @@ fn read_pubkeys_from_file(
 }
 
 fn add_subscriptions(request: &mut SubscribeRequest, pubkeys: &[Pubkey]) {
-    let mut accounts_map = HashMap::new();
-
     for pubkey in pubkeys {
-        accounts_map.insert(
+        request.accounts.insert(
             format!("account_{pubkey}"),
             SubscribeRequestFilterAccounts {
                 account: vec![pubkey.to_string()],
@@ -162,34 +178,6 @@ fn add_subscriptions(request: &mut SubscribeRequest, pubkeys: &[Pubkey]) {
             },
         );
     }
-
-    request.accounts = accounts_map;
-}
-
-async fn add_subscriptions_to_stream(
-    stream_handle: &helius_laserstream::StreamHandle,
-    pubkeys: &[Pubkey],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut accounts_map = HashMap::new();
-
-    for pubkey in pubkeys {
-        accounts_map.insert(
-            format!("account_{pubkey}"),
-            SubscribeRequestFilterAccounts {
-                account: vec![pubkey.to_string()],
-                ..Default::default()
-            },
-        );
-    }
-
-    let request = SubscribeRequest {
-        accounts: accounts_map,
-        ..Default::default()
-    };
-
-    stream_handle.write(request).await?;
-    println!("Added {} subscriptions to stream", pubkeys.len());
-    Ok(())
 }
 
 async fn send_transactions_to_accounts(
