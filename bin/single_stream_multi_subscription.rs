@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Write,
     str::FromStr,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -24,7 +25,7 @@ use solana_sdk::{
 };
 use solana_sdk_ids::system_program;
 
-const DIVIDER: usize = 100;
+const DIVIDER: usize = 1;
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
 const BATCH_SIZE: usize = 5_000 / DIVIDER;
 const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
@@ -35,7 +36,7 @@ const TRANSFERS_PER_TX: usize = 10;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = std::env::var("HELIUS_API_KEY")
         .expect("HELIUS_API_KEY env var not set");
-    let rpc_url = "https://api.devnet.solana.com";
+    let rpc_url = format!("https://devnet.helius-rpc.com/?api-key={api_key}");
 
     println!("Reading pubkeys from {ACCOUNTS_FILE}");
     let all_pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
@@ -76,7 +77,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let batch_map_clone = batch_map.clone();
 
     let update_task = tokio::spawn(async move {
-        let subscribed_len = subscribed_clone.lock().unwrap().len();
         let mut stream = Box::pin(stream);
         while let Some(result) = stream.next().await {
             match result {
@@ -86,7 +86,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             pubkey,
                             &subscribed_clone,
                             &updates_clone,
-                            subscribed_len,
                             &updated_count_clone,
                             &batch_map_clone,
                         );
@@ -100,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     println!("\n=== Sending transactions to first {BATCH_SIZE} accounts ===");
-    send_transactions_to_accounts(rpc_url, &first_batch).await?;
+    send_transactions_to_accounts(&rpc_url, &first_batch).await?;
 
     println!(
         "\n=== Waiting for updates (timeout: {}s) ===",
@@ -139,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "\n=== Sending transactions to {} subscribed accounts ===",
         subscribed_pubkeys.len()
     );
-    send_transactions_to_accounts(rpc_url, &subscribed_pubkeys).await?;
+    send_transactions_to_accounts(&rpc_url, &subscribed_pubkeys).await?;
 
     println!(
         "\n=== Waiting for updates (timeout: {}s) ===",
@@ -256,6 +255,7 @@ async fn send_transactions_to_accounts(
             .map(|(i, tx)| {
                 let rpc_client = Arc::clone(&rpc_client);
                 let tx = tx.clone();
+                let chunk_pubkeys = chunks[start_tx + i].to_vec();
                 tokio::spawn(async move {
                     match tokio::task::spawn_blocking(move || {
                         rpc_client.send_and_confirm_transaction(&tx)
@@ -268,12 +268,14 @@ async fn send_transactions_to_accounts(
                                 start_tx + i,
                                 Box::new(e)
                                     as Box<dyn std::error::Error + Send>,
+                                chunk_pubkeys,
                             )),
                         },
                         Err(join_err) => Err((
                             start_tx + i,
                             Box::new(join_err)
                                 as Box<dyn std::error::Error + Send>,
+                            chunk_pubkeys,
                         )),
                     }
                 })
@@ -281,6 +283,8 @@ async fn send_transactions_to_accounts(
             .collect();
 
         let results = futures::future::join_all(futures).await;
+
+        let mut bad_accounts = Vec::new();
 
         for result in results {
             match result {
@@ -294,11 +298,46 @@ async fn send_transactions_to_accounts(
                         );
                     }
                 }
-                Ok(Err((idx, e))) => {
-                    eprintln!("Transaction {idx} failed: {e}");
+                Ok(Err((idx, e, affected_pubkeys))) => {
+                    let err_msg = e.to_string();
+                    eprintln!("Transaction {idx} failed: {err_msg}");
+
+                    if err_msg.contains("Transaction simulation failed")
+                        && err_msg.contains("account")
+                        && err_msg.contains("with insufficient funds for rent")
+                    {
+                        eprintln!(
+                            "Detected insufficient rent error. Checking affected accounts..."
+                        );
+                        bad_accounts.extend(affected_pubkeys);
+                    }
                 }
                 Err(e) => {
                     eprintln!("Spawn error: {e}");
+                }
+            }
+        }
+
+        if !bad_accounts.is_empty() {
+            match check_accounts_for_rent(&rpc_client, &bad_accounts) {
+                Ok(insufficient) => {
+                    if !insufficient.is_empty() {
+                        eprintln!(
+                            "\n⚠️  Found {} accounts with insufficient rent balance",
+                            insufficient.len()
+                        );
+                        if let Err(e) = remove_accounts_from_file(
+                            ACCOUNTS_FILE,
+                            &insufficient,
+                        ) {
+                            eprintln!(
+                                "Failed to remove accounts from file: {e}"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Failed to check account balances: {e}");
                 }
             }
         }
@@ -405,7 +444,6 @@ fn handle_account_update(
     pubkey: Pubkey,
     subscribed_accounts: &Arc<Mutex<HashSet<Pubkey>>>,
     updated_accounts: &Arc<Mutex<HashSet<Pubkey>>>,
-    subscribed_len: usize,
     updated_count: &Arc<AtomicUsize>,
     batch_map: &HashMap<Pubkey, usize>,
 ) {
@@ -416,13 +454,89 @@ fn handle_account_update(
         if is_new {
             updated_count.fetch_add(1, Ordering::Relaxed);
             let batch = batch_map.get(&pubkey).copied().unwrap_or(0);
+            let total_subscribed = subscribed_accounts.lock().unwrap().len();
             println!(
                 "✓ Update received for {} (batch {}) ({}/{})",
                 pubkey,
                 batch,
                 updated_count.load(Ordering::Relaxed),
-                subscribed_len
+                total_subscribed
             );
         }
     }
+}
+
+const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
+
+fn check_accounts_for_rent(
+    rpc_client: &RpcClient,
+    pubkeys: &[Pubkey],
+) -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
+    let mut insufficient_accounts = Vec::new();
+
+    println!(
+        "Checking {} accounts for sufficient rent balance...",
+        pubkeys.len()
+    );
+
+    for pubkey in pubkeys {
+        let sdk_pubkey =
+            solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
+
+        match rpc_client.get_balance(&sdk_pubkey) {
+            Ok(balance) => {
+                if balance < MIN_RENT_EXEMPT_BALANCE {
+                    println!(
+                        "Account {pubkey} has insufficient balance: {balance} lamports (minimum: {MIN_RENT_EXEMPT_BALANCE})"
+                    );
+                    insufficient_accounts.push(*pubkey);
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to get balance for {pubkey}: {e}");
+            }
+        }
+    }
+
+    Ok(insufficient_accounts)
+}
+
+fn remove_accounts_from_file(
+    path: &str,
+    accounts_to_remove: &[Pubkey],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if accounts_to_remove.is_empty() {
+        return Ok(());
+    }
+
+    println!(
+        "\nRemoving {} accounts from {}",
+        accounts_to_remove.len(),
+        path
+    );
+
+    let content = fs::read_to_string(path)?;
+    let remove_set: HashSet<String> =
+        accounts_to_remove.iter().map(|p| p.to_string()).collect();
+
+    let remaining_lines: Vec<String> = content
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !remove_set.contains(trimmed)
+        })
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut file = fs::File::create(path)?;
+    for line in remaining_lines {
+        writeln!(file, "{line}")?;
+    }
+
+    println!(
+        "Successfully removed {} accounts from {}",
+        accounts_to_remove.len(),
+        path
+    );
+    Ok(())
 }
