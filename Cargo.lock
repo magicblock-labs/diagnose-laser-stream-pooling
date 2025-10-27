@@ -1958,6 +1958,7 @@ dependencies = [
  "bincode",
  "futures",
  "helius-laserstream",
+ "rand 0.8.5",
  "reqwest 0.12.24",
  "serde",
  "serde_json",

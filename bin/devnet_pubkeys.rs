@@ -2,6 +2,7 @@ use std::{collections::HashSet, fs, io::Write, sync::Arc};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures::future;
+use rand::Rng;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::config::RpcBlockConfig;
 use solana_sdk::{
@@ -80,17 +81,21 @@ async fn fetch_random_accounts(
         max_supported_transaction_version: Some(0),
     };
 
-    let mut slots_to_fetch = Vec::new();
-    let mut slot = current_slot;
-    while slot > current_slot.saturating_sub(10000)
-        && slots_to_fetch.len() < 10000
-    {
-        // limit to 10000 slots
-        slots_to_fetch.push(slot);
-        slot = slot.saturating_sub(1);
+    let mut rng = rand::thread_rng();
+    let mut slots_to_fetch = HashSet::new();
+    let min_slot = current_slot.saturating_sub(500_000);
+    while slots_to_fetch.len() < 10_000 {
+        let random_slot = rng.gen_range(min_slot..=current_slot);
+        slots_to_fetch.insert(random_slot);
     }
+    let slots_to_fetch: Vec<u64> = slots_to_fetch.into_iter().collect();
 
-    println!("Fetching {} blocks in parallel...", slots_to_fetch.len());
+    println!(
+        "Fetching {} random blocks in parallel from slots {} to {}...",
+        slots_to_fetch.len(),
+        min_slot,
+        current_slot
+    );
 
     let mut futures = Vec::new();
     for slot in slots_to_fetch {
