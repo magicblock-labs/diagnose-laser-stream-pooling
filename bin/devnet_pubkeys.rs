@@ -1,6 +1,7 @@
-use std::{collections::HashSet, fs, io::Write};
+use std::{collections::HashSet, fs, io::Write, sync::Arc};
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use futures::future;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::config::RpcBlockConfig;
 use solana_sdk::{
@@ -14,9 +15,55 @@ use solana_transaction_status::{
 
 const HELIUS_DEVNET_URL: &str = "https://devnet.helius-rpc.com";
 const TARGET_ACCOUNTS: usize = 10_000;
+const CANDIDATE_ACCOUNTS: usize = 1_000_000;
 
-fn fetch_random_accounts(
-    client: &RpcClient,
+fn process_transaction(
+    tx_data: &str,
+    candidate_accounts: &mut HashSet<Pubkey>,
+    system_program_id: &Pubkey,
+) {
+    let tx_bytes = match BASE64.decode(tx_data.as_bytes()) {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let transaction: Transaction = match bincode::deserialize(&tx_bytes) {
+        Ok(tx) => tx,
+        Err(_) => return,
+    };
+
+    for account_key in &transaction.message.account_keys {
+        if *account_key != *system_program_id {
+            candidate_accounts.insert(*account_key);
+            if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
+                break;
+            }
+        }
+    }
+}
+
+fn process_block(
+    block: solana_transaction_status::UiConfirmedBlock,
+    candidate_accounts: &mut HashSet<Pubkey>,
+    system_program_id: &Pubkey,
+) {
+    if let Some(transactions) = block.transactions {
+        for tx in transactions {
+            if let EncodedTransaction::Binary(tx_data, _) = tx.transaction {
+                process_transaction(
+                    &tx_data,
+                    candidate_accounts,
+                    system_program_id,
+                );
+                if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_random_accounts(
+    client: Arc<RpcClient>,
     count: usize,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut candidate_accounts = HashSet::new();
@@ -33,51 +80,37 @@ fn fetch_random_accounts(
         max_supported_transaction_version: Some(0),
     };
 
+    let mut slots_to_fetch = Vec::new();
     let mut slot = current_slot;
-    while candidate_accounts.len() < count
-        && slot > current_slot.saturating_sub(10000)
+    while slot > current_slot.saturating_sub(10000)
+        && slots_to_fetch.len() < 10000
     {
-        if slot % 100 == 0 {
-            println!(
-                "Progress: {} candidate accounts found, scanning slot {}",
-                candidate_accounts.len(),
-                slot
-            );
-        }
+        // limit to 10000 slots
+        slots_to_fetch.push(slot);
+        slot = slot.saturating_sub(1);
+    }
 
-        let block_result = client.get_block_with_config(slot, config.clone());
-        if let Ok(block) = block_result {
-            if let Some(transactions) = block.transactions {
-                for tx in transactions {
-                    if let EncodedTransaction::Binary(tx_data, _encoding) =
-                        tx.transaction
-                    {
-                        if let Ok(tx_bytes) = BASE64.decode(tx_data.as_bytes())
-                        {
-                            if let Ok(transaction) =
-                                bincode::deserialize::<Transaction>(&tx_bytes)
-                            {
-                                for account_key in
-                                    &transaction.message.account_keys
-                                {
-                                    if *account_key != system_program_id {
-                                        candidate_accounts.insert(*account_key);
-                                        if candidate_accounts.len() >= count {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if candidate_accounts.len() >= count {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+    println!("Fetching {} blocks in parallel...", slots_to_fetch.len());
+
+    let mut futures = Vec::new();
+    for slot in slots_to_fetch {
+        let client_clone = Arc::clone(&client);
+        let config_clone = config.clone();
+        let future = tokio::task::spawn_blocking(move || {
+            client_clone.get_block_with_config(slot, config_clone)
+        });
+        futures.push(future);
+    }
+
+    let results = future::join_all(futures).await;
+
+    for result in results {
+        if let Ok(Ok(block)) = result {
+            process_block(block, &mut candidate_accounts, &system_program_id);
+            if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
+                break;
             }
         }
-
-        slot = slot.saturating_sub(1);
     }
 
     // Now filter to only accounts owned by system program
@@ -115,19 +148,20 @@ fn find_next_filename(base_dir: &str) -> String {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = std::env::var("HELIUS_API_KEY")
         .expect("HELIUS_API_KEY environment variable must be set");
 
     let rpc_url = format!("{}/?api-key={}", HELIUS_DEVNET_URL, api_key);
-    let client = RpcClient::new(rpc_url);
+    let client = Arc::new(RpcClient::new(rpc_url));
 
     println!(
         "Fetching {} random system program accounts from devnet...",
         TARGET_ACCOUNTS
     );
 
-    let accounts = fetch_random_accounts(&client, TARGET_ACCOUNTS)?;
+    let accounts = fetch_random_accounts(client, TARGET_ACCOUNTS).await?;
 
     fs::create_dir_all("./data")?;
     let output_file = find_next_filename("./data");
