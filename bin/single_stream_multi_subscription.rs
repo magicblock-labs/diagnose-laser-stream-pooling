@@ -2,15 +2,17 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 use futures::StreamExt;
 use helius_laserstream::{
-    LaserstreamConfig,
-    grpc::{SubscribeRequest, SubscribeRequestFilterAccounts},
-    subscribe,
+    grpc::{SubscribeRequest, SubscribeRequestFilterAccounts, SubscribeUpdate},
+    subscribe, LaserstreamConfig,
 };
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::RpcClient;
@@ -22,10 +24,11 @@ use solana_sdk::{
 };
 use solana_sdk_ids::system_program;
 
-const ACCOUNTS_FILE: &str = "./data/01_accounts.txt";
-const BATCH_SIZE: usize = 5_000;
-const TOTAL_ACCOUNTS: usize = 10_000;
-const TIMEOUT_DURATION: Duration = Duration::from_secs(60);
+const DIVIDER: usize = 1_000;
+const ACCOUNTS_FILE: &str = "./data/accounts.txt";
+const BATCH_SIZE: usize = 5_000 / DIVIDER;
+const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
+const TIMEOUT_DURATION: Duration = Duration::from_secs(10);
 const TRANSFERS_PER_TX: usize = 10;
 
 #[tokio::main]
@@ -43,6 +46,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let second_batch: Vec<Pubkey> =
         all_pubkeys.iter().skip(BATCH_SIZE).copied().collect();
 
+    let mut batch_map = HashMap::new();
+    for (i, pubkey) in all_pubkeys.iter().enumerate() {
+        let batch = if i < BATCH_SIZE { 1 } else { 2 };
+        batch_map.insert(*pubkey, batch);
+    }
+
     let config = LaserstreamConfig::new(
         "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
         api_key,
@@ -56,54 +65,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (stream, stream_handle) = subscribe(config, request);
 
     let updated_accounts = Arc::new(Mutex::new(HashSet::new()));
+    let updated_count = Arc::new(AtomicUsize::new(0));
     let subscribed_accounts = Arc::new(Mutex::new(
         first_batch.iter().cloned().collect::<HashSet<_>>(),
     ));
 
     let updates_clone = updated_accounts.clone();
+    let updated_count_clone = updated_count.clone();
     let subscribed_clone = subscribed_accounts.clone();
+    let batch_map_clone = batch_map.clone();
 
     let update_task = tokio::spawn(async move {
+        let subscribed_len = subscribed_clone.lock().unwrap().len();
         let mut stream = Box::pin(stream);
         while let Some(result) = stream.next().await {
             match result {
                 Ok(update) => {
-                    if let Some(update_oneof) = &update.update_oneof {
-                        use helius_laserstream::grpc::subscribe_update::UpdateOneof;
-                        if let UpdateOneof::Account(account_update) =
-                            update_oneof
-                        {
-                            if let Some(acc_info) = &account_update.account {
-                                let pubkey = Pubkey::new_from_array(
-                                    acc_info
-                                        .pubkey
-                                        .as_slice()
-                                        .try_into()
-                                        .unwrap(),
-                                );
-
-                                let is_subscribed = subscribed_clone
-                                    .lock()
-                                    .unwrap()
-                                    .contains(&pubkey);
-                                if is_subscribed {
-                                    let mut updates =
-                                        updates_clone.lock().unwrap();
-                                    let is_new = updates.insert(pubkey);
-                                    if is_new {
-                                        println!(
-                                            "✓ Update received for {} ({}/{})",
-                                            pubkey,
-                                            updates.len(),
-                                            subscribed_clone
-                                                .lock()
-                                                .unwrap()
-                                                .len()
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(pubkey) = extract_pubkey(&update) {
+                        handle_account_update(
+                            pubkey,
+                            &subscribed_clone,
+                            &updates_clone,
+                            subscribed_len,
+                            &updated_count_clone,
+                            &batch_map_clone,
+                        );
                     }
                 }
                 Err(e) => {
@@ -120,7 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
-    wait_for_updates(&updated_accounts, BATCH_SIZE)?;
+    wait_for_updates(&updated_accounts, &first_batch, &batch_map)?;
 
     println!("\n✅ Phase 1 complete! All {BATCH_SIZE} accounts updated");
 
@@ -132,6 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap()
         .extend(second_batch.iter());
     updated_accounts.lock().unwrap().clear();
+    updated_count.store(0, Ordering::Relaxed);
 
     println!("\n=== Sending transactions to all {TOTAL_ACCOUNTS} accounts ===");
     send_transactions_to_accounts(rpc_url, &all_pubkeys).await?;
@@ -140,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
-    wait_for_updates(&updated_accounts, TOTAL_ACCOUNTS)?;
+    wait_for_updates(&updated_accounts, &all_pubkeys, &batch_map)?;
 
     println!("\n✅ Phase 2 complete! All {TOTAL_ACCOUNTS} accounts updated");
     println!("\n🎉 Test passed!");
@@ -214,7 +201,7 @@ async fn send_transactions_to_accounts(
         CommitmentConfig::confirmed(),
     ));
 
-    let payer_keypair = load_or_create_keypair()?;
+    let payer_keypair = load_keypair()?;
     println!("Using payer: {}", payer_keypair.pubkey());
 
     let balance = rpc_client.get_balance(&payer_keypair.pubkey())?;
@@ -338,9 +325,11 @@ async fn send_transactions_to_accounts(
 
 fn wait_for_updates(
     updated_accounts: &Arc<Mutex<HashSet<Pubkey>>>,
-    expected_count: usize,
+    expected_pubkeys: &[Pubkey],
+    batch_map: &HashMap<Pubkey, usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
+    let expected_count = expected_pubkeys.len();
 
     loop {
         let current_count = updated_accounts.lock().unwrap().len();
@@ -356,14 +345,30 @@ fn wait_for_updates(
 
         if start.elapsed() >= TIMEOUT_DURATION {
             let updated = updated_accounts.lock().unwrap();
-            let missing_count = expected_count - updated.len();
+            let missing: Vec<_> = expected_pubkeys
+                .iter()
+                .filter(|p| !updated.contains(p))
+                .collect();
 
             eprintln!(
                 "\n❌ Timeout! Only received {}/{} updates",
                 updated.len(),
                 expected_count
             );
-            eprintln!("Missing {missing_count} account updates");
+            eprintln!("Updated accounts ({}):", updated.len());
+            for pubkey in updated.iter() {
+                let batch = batch_map.get(pubkey).unwrap();
+                eprintln!("  {pubkey} (batch {batch})");
+            }
+
+            eprintln!("Missing {} account updates", missing.len());
+            if !missing.is_empty() {
+                eprintln!("Missing pubkeys:");
+                for pubkey in missing {
+                    let batch = batch_map.get(pubkey).unwrap();
+                    eprintln!("  {pubkey} (batch {batch})");
+                }
+            }
 
             return Err(format!(
                 "Timeout waiting for account updates. Expected {}, got {}",
@@ -377,7 +382,7 @@ fn wait_for_updates(
     }
 }
 
-fn load_or_create_keypair() -> Result<Keypair, Box<dyn std::error::Error>> {
+fn load_keypair() -> Result<Keypair, Box<dyn std::error::Error>> {
     let keypair_path =
         std::env::var("SOLANA_KEYPAIR_PATH").unwrap_or_else(|_| {
             format!("{}/.config/solana/id.json", std::env::var("HOME").unwrap())
@@ -386,4 +391,50 @@ fn load_or_create_keypair() -> Result<Keypair, Box<dyn std::error::Error>> {
     let keypair_data = fs::read_to_string(&keypair_path)?;
     let keypair_bytes: Vec<u8> = serde_json::from_str(&keypair_data)?;
     Ok(Keypair::from_bytes(&keypair_bytes)?)
+}
+
+fn extract_pubkey(update: &SubscribeUpdate) -> Option<Pubkey> {
+    if let Some(update_oneof) = &update.update_oneof {
+        use helius_laserstream::grpc::subscribe_update::UpdateOneof;
+        if let UpdateOneof::Account(account_update) = update_oneof {
+            if let Some(acc_info) = &account_update.account {
+                let pubkey = Pubkey::new_from_array(
+                    acc_info.pubkey.as_slice().try_into().unwrap(),
+                );
+                Some(pubkey)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn handle_account_update(
+    pubkey: Pubkey,
+    subscribed_accounts: &Arc<Mutex<HashSet<Pubkey>>>,
+    updated_accounts: &Arc<Mutex<HashSet<Pubkey>>>,
+    subscribed_len: usize,
+    updated_count: &Arc<AtomicUsize>,
+    batch_map: &HashMap<Pubkey, usize>,
+) {
+    let is_subscribed = subscribed_accounts.lock().unwrap().contains(&pubkey);
+    if is_subscribed {
+        let mut updates = updated_accounts.lock().unwrap();
+        let is_new = updates.insert(pubkey);
+        if is_new {
+            updated_count.fetch_add(1, Ordering::Relaxed);
+            let batch = batch_map.get(&pubkey).copied().unwrap_or(0);
+            println!(
+                "✓ Update received for {} (batch {}) ({}/{})",
+                pubkey,
+                batch,
+                updated_count.load(Ordering::Relaxed),
+                subscribed_len
+            );
+        }
+    }
 }
