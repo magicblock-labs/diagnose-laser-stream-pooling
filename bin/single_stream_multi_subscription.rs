@@ -15,6 +15,7 @@ use helius_laserstream::{
     grpc::{SubscribeRequest, SubscribeRequestFilterAccounts, SubscribeUpdate},
     subscribe, LaserstreamConfig,
 };
+use log::*;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_sdk::{
@@ -27,20 +28,23 @@ use solana_sdk_ids::system_program;
 
 const DIVIDER: usize = 1;
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
-const TOTAL_ACCOUNTS: usize = 2_000 / DIVIDER;
+const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(10);
 const TRANSFERS_PER_TX: usize = 10;
+const MAX_ACCOUNTS_PER_STREAM: usize = 2_000;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    env_logger::init();
+
     let api_key = std::env::var("HELIUS_API_KEY")
         .expect("HELIUS_API_KEY env var not set");
     let rpc_url = format!("https://devnet.helius-rpc.com/?api-key={api_key}");
 
-    println!("Reading pubkeys from {ACCOUNTS_FILE}");
+    info!("Reading pubkeys from {}", ACCOUNTS_FILE);
     let all_pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
-    println!("Read {} pubkeys", all_pubkeys.len());
+    info!("Read {} pubkeys", all_pubkeys.len());
 
     let first_batch: Vec<Pubkey> =
         all_pubkeys.iter().take(BATCH_SIZE).copied().collect();
@@ -53,78 +57,143 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         batch_map.insert(*pubkey, batch);
     }
 
-    let config = LaserstreamConfig::new(
-        "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
-        api_key,
-    );
-
-    let mut request = SubscribeRequest::default();
-
-    println!("\n=== Phase 1: Subscribe to first {BATCH_SIZE} accounts ===");
-    add_subscriptions(&mut request, &first_batch);
-
-    let (stream, stream_handle) = subscribe(config, request);
-
     let updated_accounts = Arc::new(Mutex::new(HashSet::new()));
     let updated_count = Arc::new(AtomicUsize::new(0));
-    let subscribed_accounts = Arc::new(Mutex::new(
-        first_batch.iter().cloned().collect::<HashSet<_>>(),
-    ));
+    let subscribed_accounts = Arc::new(Mutex::new(HashSet::new()));
 
-    let updates_clone = updated_accounts.clone();
-    let updated_count_clone = updated_count.clone();
-    let subscribed_clone = subscribed_accounts.clone();
-    let batch_map_clone = batch_map.clone();
+    info!(
+        "\n=== Phase 1: Subscribe to first {} accounts ===",
+        BATCH_SIZE
+    );
 
-    let update_task = tokio::spawn(async move {
-        let mut stream = Box::pin(stream);
-        while let Some(result) = stream.next().await {
-            match result {
-                Ok(update) => {
-                    if let Some(pubkey) = extract_pubkey(&update) {
-                        handle_account_update(
-                            pubkey,
-                            &subscribed_clone,
-                            &updates_clone,
-                            &updated_count_clone,
-                            &batch_map_clone,
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Stream error: {e}");
-                }
-            }
-        }
-    });
+    let mut stream_chunks = chunk_accounts(&first_batch);
 
-    println!("\n=== Sending transactions to first {BATCH_SIZE} accounts ===");
+    let mut stream_handles = Vec::new();
+    let mut update_tasks = Vec::new();
+
+    info!("Subscribing to {} accounts", first_batch.len());
+    for (stream_idx, chunk) in stream_chunks.iter().enumerate() {
+        debug!(
+            "  Creating stream {} for {} accounts",
+            stream_idx + 1,
+            chunk.len()
+        );
+
+        let config = LaserstreamConfig::new(
+            "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
+            api_key.clone(),
+        );
+
+        let mut request = SubscribeRequest::default();
+        add_subscriptions(&mut request, chunk);
+
+        let (stream, stream_handle) = subscribe(config, request);
+        stream_handles.push(stream_handle);
+
+        subscribed_accounts.lock().unwrap().extend(chunk.iter());
+
+        let update_task = create_update_task(
+            stream,
+            Arc::clone(&subscribed_accounts),
+            Arc::clone(&updated_accounts),
+            Arc::clone(&updated_count),
+            batch_map.clone(),
+        );
+        update_tasks.push(update_task);
+    }
+    info!("Subscribed to {} accounts", first_batch.len());
+
+    info!(
+        "\n=== Sending transactions to first {} accounts ===",
+        BATCH_SIZE
+    );
+    info!(
+        "Sending {} transactions",
+        first_batch.len() / TRANSFERS_PER_TX
+    );
     send_transactions_to_accounts(&rpc_url, &first_batch).await?;
+    info!("Sent {} transactions", first_batch.len() / TRANSFERS_PER_TX);
 
-    println!(
+    info!(
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
     wait_for_updates(&updated_accounts, &first_batch, &batch_map)?;
 
-    println!("\n✅ Phase 1 complete! All {BATCH_SIZE} accounts updated");
+    info!("\n✅ Phase 1 complete! All {} accounts updated", BATCH_SIZE);
 
-    println!("\n=== Phase 2: Adding {BATCH_SIZE} more subscriptions ===");
-    subscribed_accounts
-        .lock()
-        .unwrap()
-        .extend(second_batch.iter());
+    info!(
+        "\n=== Phase 2: Adding {} more subscriptions ===",
+        BATCH_SIZE
+    );
 
-    let all_subscribed: Vec<Pubkey> = subscribed_accounts
-        .lock()
-        .unwrap()
-        .iter()
-        .cloned()
-        .collect();
+    let second_batch_chunks = chunk_accounts(&second_batch);
 
-    let mut request = SubscribeRequest::default();
-    add_subscriptions(&mut request, &all_subscribed);
-    stream_handle.write(request).await?;
+    let mut new_stream_accounts = Vec::new();
+
+    for (chunk_idx, chunk) in second_batch_chunks.iter().enumerate() {
+        let stream_idx = stream_chunks.len() + chunk_idx;
+
+        if stream_idx < stream_handles.len() {
+            debug!(
+                "Adding {} accounts to existing stream {}",
+                chunk.len(),
+                stream_idx + 1
+            );
+
+            let all_on_stream: Vec<Pubkey> = stream_chunks[stream_idx]
+                .iter()
+                .chain(chunk.iter())
+                .cloned()
+                .collect();
+
+            let request = create_request_for_accounts(&all_on_stream);
+            stream_handles[stream_idx].write(request).await?;
+
+            // Update the stored chunks to include new accounts
+            stream_chunks[stream_idx].extend(chunk.iter().cloned());
+        } else {
+            debug!(
+                "Will create new stream {} for {} accounts",
+                stream_idx + 1,
+                chunk.len()
+            );
+            new_stream_accounts.extend(chunk.iter().cloned());
+        }
+
+        subscribed_accounts.lock().unwrap().extend(chunk.iter());
+    }
+
+    if !new_stream_accounts.is_empty() {
+        let new_chunks = chunk_accounts(&new_stream_accounts);
+
+        for chunk in new_chunks {
+            let config = LaserstreamConfig::new(
+                "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
+                api_key.clone(),
+            );
+
+            let mut request = SubscribeRequest::default();
+            add_subscriptions(&mut request, &chunk);
+
+            let (stream, stream_handle) = subscribe(config, request);
+            stream_handles.push(stream_handle);
+
+            subscribed_accounts.lock().unwrap().extend(chunk.iter());
+
+            let update_task = create_update_task(
+                stream,
+                Arc::clone(&subscribed_accounts),
+                Arc::clone(&updated_accounts),
+                Arc::clone(&updated_count),
+                batch_map.clone(),
+            );
+            update_tasks.push(update_task);
+
+            stream_chunks.push(chunk);
+        }
+    }
+
     updated_accounts.lock().unwrap().clear();
     updated_count.store(0, Ordering::Relaxed);
 
@@ -134,22 +203,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         combined
     };
 
-    println!(
+    info!(
         "\n=== Sending transactions to {} subscribed accounts ===",
         subscribed_pubkeys.len()
     );
+    info!(
+        "Sending total {} transactions",
+        subscribed_pubkeys.len() / TRANSFERS_PER_TX
+    );
     send_transactions_to_accounts(&rpc_url, &subscribed_pubkeys).await?;
 
-    println!(
+    info!(
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
     wait_for_updates(&updated_accounts, &subscribed_pubkeys, &batch_map)?;
 
-    println!("\n✅ Phase 2 complete! All {TOTAL_ACCOUNTS} accounts updated");
-    println!("\n🎉 Test passed!");
+    info!(
+        "\n✅ Phase 2 complete! All {} accounts updated",
+        TOTAL_ACCOUNTS
+    );
+    info!("\n🎉 Test passed!");
 
-    update_task.abort();
+    for task in update_tasks {
+        task.abort();
+    }
     Ok(())
 }
 
@@ -189,16 +267,17 @@ async fn send_transactions_to_accounts(
     ));
 
     let payer_keypair = load_keypair()?;
-    println!("Using payer: {}", payer_keypair.pubkey());
+    debug!("Using payer: {}", payer_keypair.pubkey());
 
     let balance = rpc_client.get_balance(&payer_keypair.pubkey())?;
-    println!("Payer balance: {balance} lamports");
+    debug!("Payer balance: {} lamports", balance);
 
     let chunks: Vec<_> = pubkeys.chunks(TRANSFERS_PER_TX).collect();
     let total_txs = chunks.len();
 
-    println!(
-        "Sending {total_txs} transactions with up to {TRANSFERS_PER_TX} transfers each"
+    info!(
+        "Sending {} transactions with up to {} transfers each",
+        total_txs, TRANSFERS_PER_TX
     );
 
     // Build all unsigned transactions
@@ -229,14 +308,15 @@ async fn send_transactions_to_accounts(
 
     // Send transactions in parallel chunks of 100
     const PARALLEL_CHUNK_SIZE: usize = 100;
-    for (chunk_idx, tx_chunk) in
-        transactions.chunks_mut(PARALLEL_CHUNK_SIZE).enumerate()
-    {
+    let tx_chunks = transactions.chunks_mut(PARALLEL_CHUNK_SIZE);
+    let tx_chunks_len = tx_chunks.len();
+    debug!("Sending {} transaction chunks in parallel", tx_chunks_len);
+    for (chunk_idx, tx_chunk) in tx_chunks.enumerate() {
         let start_tx = chunk_idx * PARALLEL_CHUNK_SIZE;
-        println!(
+        debug!(
             "Sending parallel chunk {}/{} (txs {}-{})",
             chunk_idx + 1,
-            total_txs.div_ceil(PARALLEL_CHUNK_SIZE),
+            tx_chunks_len,
             start_tx + 1,
             (start_tx + tx_chunk.len()).min(total_txs)
         );
@@ -290,7 +370,7 @@ async fn send_transactions_to_accounts(
             match result {
                 Ok(Ok((idx, sig))) => {
                     if (idx + 1) % 100 == 0 || idx == total_txs - 1 {
-                        println!(
+                        debug!(
                             "Sent {}/{} transactions (sig: {})",
                             idx + 1,
                             total_txs,
@@ -300,20 +380,18 @@ async fn send_transactions_to_accounts(
                 }
                 Ok(Err((idx, e, affected_pubkeys))) => {
                     let err_msg = e.to_string();
-                    eprintln!("Transaction {idx} failed: {err_msg}");
+                    error!("Transaction {} failed: {}", idx, err_msg);
 
                     if err_msg.contains("Transaction simulation failed")
                         && err_msg.contains("account")
                         && err_msg.contains("with insufficient funds for rent")
                     {
-                        eprintln!(
-                            "Detected insufficient rent error. Checking affected accounts..."
-                        );
+                        warn!("Detected insufficient rent error. Checking affected accounts...");
                         bad_accounts.extend(affected_pubkeys);
                     }
                 }
                 Err(e) => {
-                    eprintln!("Spawn error: {e}");
+                    error!("Spawn error: {}", e);
                 }
             }
         }
@@ -322,22 +400,23 @@ async fn send_transactions_to_accounts(
             match check_accounts_for_rent(&rpc_client, &bad_accounts) {
                 Ok(insufficient) => {
                     if !insufficient.is_empty() {
-                        eprintln!(
-                            "\n⚠️  Found {} accounts with insufficient rent balance",
+                        warn!(
+                            "Found {} accounts with insufficient rent balance",
                             insufficient.len()
                         );
                         if let Err(e) = remove_accounts_from_file(
                             ACCOUNTS_FILE,
                             &insufficient,
                         ) {
-                            eprintln!(
-                                "Failed to remove accounts from file: {e}"
+                            error!(
+                                "Failed to remove accounts from file: {}",
+                                e
                             );
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("Failed to check account balances: {e}");
+                    error!("Failed to check account balances: {}", e);
                 }
             }
         }
@@ -346,7 +425,7 @@ async fn send_transactions_to_accounts(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    println!("All transactions sent");
+    info!("All transactions sent");
     Ok(())
 }
 
@@ -362,7 +441,12 @@ fn wait_for_updates(
         let current_count = updated_accounts.lock().unwrap().len();
 
         if current_count >= expected_count {
-            println!(
+            trace!(
+                "Received all {} account updates in {:?}",
+                expected_count,
+                start.elapsed()
+            );
+            info!(
                 "Received all {} updates in {:?}",
                 expected_count,
                 start.elapsed()
@@ -377,24 +461,21 @@ fn wait_for_updates(
                 .filter(|p| !updated.contains(p))
                 .collect();
 
-            eprintln!(
-                "\n❌ Timeout! Only received {}/{} updates",
+            error!(
+                "Timeout! Only received {}/{} updates",
                 updated.len(),
                 expected_count
             );
-            eprintln!("Updated accounts ({}):", updated.len());
+            trace!("Updated accounts ({})", updated.len());
             for pubkey in updated.iter() {
                 let batch = batch_map.get(pubkey).unwrap();
-                eprintln!("  {pubkey} (batch {batch})");
+                trace!("  {} (batch {})", pubkey, batch);
             }
 
-            eprintln!("Missing {} account updates", missing.len());
-            if !missing.is_empty() {
-                eprintln!("Missing pubkeys:");
-                for pubkey in missing {
-                    let batch = batch_map.get(pubkey).unwrap();
-                    eprintln!("  {pubkey} (batch {batch})");
-                }
+            debug!("Missing {} account updates", missing.len());
+            for pubkey in missing.iter() {
+                let batch = batch_map.get(pubkey).unwrap();
+                debug!("  Missing {} (batch {})", pubkey, batch);
             }
 
             return Err(format!(
@@ -455,11 +536,12 @@ fn handle_account_update(
             updated_count.fetch_add(1, Ordering::Relaxed);
             let batch = batch_map.get(&pubkey).copied().unwrap_or(0);
             let total_subscribed = subscribed_accounts.lock().unwrap().len();
-            println!(
-                "✓ Update received for {} (batch {}) ({}/{})",
+            let current_count = updated_count.load(Ordering::Relaxed);
+            trace!(
+                "Updated account {} (batch {}) ({}/{})",
                 pubkey,
                 batch,
-                updated_count.load(Ordering::Relaxed),
+                current_count,
                 total_subscribed
             );
         }
@@ -474,7 +556,7 @@ fn check_accounts_for_rent(
 ) -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
     let mut insufficient_accounts = Vec::new();
 
-    println!(
+    info!(
         "Checking {} accounts for sufficient rent balance...",
         pubkeys.len()
     );
@@ -486,19 +568,74 @@ fn check_accounts_for_rent(
         match rpc_client.get_balance(&sdk_pubkey) {
             Ok(balance) => {
                 if balance < MIN_RENT_EXEMPT_BALANCE {
-                    println!(
-                        "Account {pubkey} has insufficient balance: {balance} lamports (minimum: {MIN_RENT_EXEMPT_BALANCE})"
+                    warn!(
+                        "Account {} has insufficient balance: {} lamports (minimum: {})",
+                        pubkey, balance, MIN_RENT_EXEMPT_BALANCE
                     );
                     insufficient_accounts.push(*pubkey);
                 }
             }
             Err(e) => {
-                eprintln!("Failed to get balance for {pubkey}: {e}");
+                error!("Failed to get balance for {}: {}", pubkey, e);
             }
         }
     }
 
     Ok(insufficient_accounts)
+}
+
+fn chunk_accounts(accounts: &[Pubkey]) -> Vec<Vec<Pubkey>> {
+    accounts
+        .chunks(MAX_ACCOUNTS_PER_STREAM - 1)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+fn create_update_task<E>(
+    stream: impl futures::Stream<Item = Result<SubscribeUpdate, E>> + Send + 'static,
+    subscribed_accounts: Arc<Mutex<HashSet<Pubkey>>>,
+    updated_accounts: Arc<Mutex<HashSet<Pubkey>>>,
+    updated_count: Arc<AtomicUsize>,
+    batch_map: HashMap<Pubkey, usize>,
+) -> tokio::task::JoinHandle<()>
+where
+    E: std::error::Error + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut stream = Box::pin(stream);
+        while let Some(result) = stream.next().await {
+            match result {
+                Ok(update) => {
+                    if let Some(pubkey) = extract_pubkey(&update) {
+                        handle_account_update(
+                            pubkey,
+                            &subscribed_accounts,
+                            &updated_accounts,
+                            &updated_count,
+                            &batch_map,
+                        );
+                    }
+                }
+                Err(e) => {
+                    error!("Stream error: {}", e);
+                }
+            }
+        }
+    })
+}
+
+fn create_request_for_accounts(accounts: &[Pubkey]) -> SubscribeRequest {
+    let mut request = SubscribeRequest::default();
+    for pubkey in accounts {
+        request.accounts.insert(
+            format!("account_{pubkey}"),
+            SubscribeRequestFilterAccounts {
+                account: vec![pubkey.to_string()],
+                ..Default::default()
+            },
+        );
+    }
+    request
 }
 
 fn remove_accounts_from_file(
@@ -509,8 +646,8 @@ fn remove_accounts_from_file(
         return Ok(());
     }
 
-    println!(
-        "\nRemoving {} accounts from {}",
+    info!(
+        "Removing {} accounts from {}",
         accounts_to_remove.len(),
         path
     );
@@ -533,7 +670,7 @@ fn remove_accounts_from_file(
         writeln!(file, "{line}")?;
     }
 
-    println!(
+    info!(
         "Successfully removed {} accounts from {}",
         accounts_to_remove.len(),
         path
