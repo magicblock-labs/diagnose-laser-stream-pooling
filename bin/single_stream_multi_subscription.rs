@@ -27,8 +27,8 @@ use solana_sdk_ids::system_program;
 
 const DIVIDER: usize = 1;
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
-const BATCH_SIZE: usize = 5_000 / DIVIDER;
-const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
+const TOTAL_ACCOUNTS: usize = 2_000 / DIVIDER;
+const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(10);
 const TRANSFERS_PER_TX: usize = 10;
 
