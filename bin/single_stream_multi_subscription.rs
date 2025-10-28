@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("HELIUS_API_KEY env var not set");
     let rpc_url = format!("https://devnet.helius-rpc.com/?api-key={api_key}");
 
-    info!("Reading pubkeys from {}", ACCOUNTS_FILE);
+    info!("Reading pubkeys from {ACCOUNTS_FILE}");
     let mut all_pubkeys =
         read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
     info!("Read {} pubkeys", all_pubkeys.len());
@@ -73,8 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subscribed_accounts = Arc::new(Mutex::new(HashSet::new()));
 
     info!(
-        "\n=== Phase 1: Subscribe to first {} accounts ===",
-        BATCH_SIZE
+        "\n=== Phase 1: Subscribe to first {BATCH_SIZE} accounts ==="
     );
 
     let mut stream_chunks = chunk_accounts(&first_batch);
@@ -115,8 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Subscribed to {} accounts", first_batch.len());
 
     info!(
-        "\n=== Sending transactions to first {} accounts ===",
-        BATCH_SIZE
+        "\n=== Sending transactions to first {BATCH_SIZE} accounts ==="
     );
     info!(
         "Sending {} transactions",
@@ -126,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &rpc_url,
         &first_batch,
         Arc::clone(&tx_sig_map),
+        Arc::clone(&updated_count),
     )
     .await?;
     info!("Sent {} transactions", first_batch.len() / TRANSFERS_PER_TX);
@@ -142,11 +141,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tx_sig_map,
     )?;
 
-    info!("\n✅ Phase 1 complete! All {} accounts updated", BATCH_SIZE);
+    info!("\n✅ Phase 1 complete! All {BATCH_SIZE} accounts updated");
 
     info!(
-        "\n=== Phase 2: Adding {} more subscriptions ===",
-        BATCH_SIZE
+        "\n=== Phase 2: Adding {BATCH_SIZE} more subscriptions ==="
     );
 
     let second_batch_chunks = chunk_accounts(&second_batch);
@@ -237,6 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &rpc_url,
         &subscribed_pubkeys,
         Arc::clone(&tx_sig_map),
+        Arc::clone(&updated_count),
     )
     .await?;
 
@@ -253,8 +252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     info!(
-        "\n✅ Phase 2 complete! All {} accounts updated",
-        TOTAL_ACCOUNTS
+        "\n✅ Phase 2 complete! All {TOTAL_ACCOUNTS} accounts updated"
     );
     info!("\n🎉 Test passed!");
 
@@ -292,6 +290,7 @@ async fn send_transactions_to_accounts(
     rpc_url: &str,
     pubkeys: &[Pubkey],
     tx_sig_map: Arc<Mutex<HashMap<usize, String>>>,
+    updated_count: Arc<AtomicUsize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rpc_client = Arc::new(RpcClient::new_with_commitment(
         rpc_url.to_string(),
@@ -302,14 +301,13 @@ async fn send_transactions_to_accounts(
     debug!("Using payer: {}", payer_keypair.pubkey());
 
     let balance = rpc_client.get_balance(&payer_keypair.pubkey())?;
-    debug!("Payer balance: {} lamports", balance);
+    debug!("Payer balance: {balance} lamports");
 
     let chunks: Vec<_> = pubkeys.chunks(TRANSFERS_PER_TX).collect();
     let total_txs = chunks.len();
 
     info!(
-        "Sending {} transactions with up to {} transfers each",
-        total_txs, TRANSFERS_PER_TX
+        "Sending {total_txs} transactions with up to {TRANSFERS_PER_TX} transfers each"
     );
 
     // Build all unsigned transactions
@@ -342,7 +340,7 @@ async fn send_transactions_to_accounts(
     const PARALLEL_CHUNK_SIZE: usize = 100;
     let tx_chunks = transactions.chunks_mut(PARALLEL_CHUNK_SIZE);
     let tx_chunks_len = tx_chunks.len();
-    debug!("Sending {} transaction chunks in parallel", tx_chunks_len);
+    debug!("Sending {tx_chunks_len} transaction chunks in parallel");
     for (chunk_idx, tx_chunk) in tx_chunks.enumerate() {
         let start_tx = chunk_idx * PARALLEL_CHUNK_SIZE;
         debug!(
@@ -389,7 +387,7 @@ async fn send_transactions_to_accounts(
                                     && err_msg.contains("account")
                                     && err_msg.contains("with insufficient funds for rent")
                                 {
-                                    warn!("Detected insufficient rent error for transaction {}. Resending with adjusted transfers...", tx_idx);
+                                    warn!("Detected insufficient rent error for transaction {tx_idx}. Resending with adjusted transfers...");
                                     // Build new instructions
                                     let mut new_instructions = Vec::new();
                                     for pubkey in &chunk_pubkeys {
@@ -412,7 +410,7 @@ async fn send_transactions_to_accounts(
                                                 new_instructions.push(transfer_ix);
                                             }
                                             Err(balance_err) => {
-                                                error!("Failed to get balance for {}: {}", pubkey, balance_err);
+                                                error!("Failed to get balance for {pubkey}: {balance_err}");
                                                 let transfer_ix = Instruction {
                                                 program_id: system_program::ID,
                                                 accounts: vec![
@@ -442,7 +440,7 @@ async fn send_transactions_to_accounts(
                                             {
                                                 Ok(resend_result) => match resend_result {
                                                     Ok(new_sig) => {
-                                                        info!("Resent transaction {} with signature {}", tx_idx, new_sig);
+                                                        info!("Resent transaction {tx_idx} with signature {new_sig}");
                                                         Ok((tx_idx, new_sig))
                                                     }
                                                     Err(resend_err) => Err((
@@ -499,13 +497,24 @@ async fn send_transactions_to_accounts(
                     }
                 }
                 Ok(Err((idx, e, _))) => {
-                    error!("Transaction {} failed: {}", idx, e);
+                    error!("Transaction {idx} failed: {e}");
                 }
                 Err(e) => {
-                    error!("Spawn error: {}", e);
+                    error!("Spawn error: {e}");
                 }
             }
         }
+
+        let total_triggered =
+            (chunk_idx + 1) * PARALLEL_CHUNK_SIZE * TRANSFERS_PER_TX;
+        let total_triggered = total_triggered.min(pubkeys.len());
+        let current_updates = updated_count.load(Ordering::Relaxed);
+        info!(
+            "Received {} / {} triggered / {} total updates",
+            current_updates,
+            total_triggered,
+            pubkeys.len()
+        );
 
         // Small delay between chunks to avoid overwhelming the RPC
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -557,7 +566,7 @@ fn wait_for_updates(
             trace!("Updated accounts ({})", updated.len());
             for pubkey in updated.iter() {
                 let batch = batch_map.get(pubkey).unwrap();
-                trace!("  {} (batch {})", pubkey, batch);
+                trace!("  {pubkey} (batch {batch})");
             }
 
             // Group missing updates by transaction signature
@@ -573,7 +582,7 @@ fn wait_for_updates(
                     .to_string();
                 sig_to_accounts
                     .entry(sig)
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(pubkey);
             }
 
@@ -586,7 +595,7 @@ fn wait_for_updates(
                     accounts.len()
                 ));
                 for pubkey in accounts {
-                    log_message.push_str(&format!("  {}\n", pubkey));
+                    log_message.push_str(&format!("  {pubkey}\n"));
                 }
             }
             debug!("{}", log_message.trim_end());
@@ -651,19 +660,13 @@ fn handle_account_update(
             let total_subscribed = subscribed_accounts.lock().unwrap().len();
             let current_count = updated_count.load(Ordering::Relaxed);
             trace!(
-                "Updated account {} (batch {}) ({}/{})",
-                pubkey,
-                batch,
-                current_count,
-                total_subscribed
+                "Updated account {pubkey} (batch {batch}) ({current_count}/{total_subscribed})"
             );
         }
     }
 }
 
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
-
-
 
 fn chunk_accounts(accounts: &[Pubkey]) -> Vec<Vec<Pubkey>> {
     accounts
@@ -698,7 +701,7 @@ where
                     }
                 }
                 Err(e) => {
-                    error!("Stream error: {}", e);
+                    error!("Stream error: {e}");
                 }
             }
         }
@@ -718,5 +721,3 @@ fn create_request_for_accounts(accounts: &[Pubkey]) -> SubscribeRequest {
     }
     request
 }
-
-

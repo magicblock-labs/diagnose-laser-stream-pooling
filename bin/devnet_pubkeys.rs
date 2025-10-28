@@ -86,7 +86,7 @@ fn save_fetched_slots(slots: &mut HashSet<u64>) {
     slots.extend(existing);
     let mut content = String::new();
     for slot in slots.iter() {
-        content.push_str(&format!("{}\n", slot));
+        content.push_str(&format!("{slot}\n"));
     }
     let _ = fs::write("./data/fetched_slots.txt", content);
 }
@@ -243,7 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut file = fs::File::create(&output_file)?;
     for account in &accounts {
-        writeln!(file, "{}", account)?;
+        writeln!(file, "{account}")?;
     }
 
     println!(
