@@ -33,7 +33,7 @@ const TOTAL_ACCOUNTS: usize = 60_000 / DIVIDER;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
-const MAX_ACCOUNTS_PER_STREAM: usize = 1_000;
+const MAX_ACCOUNTS_PER_STREAM: usize = 2_000;
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
 const PARALLEL_CHUNK_SIZE: usize = 100;
 
@@ -66,6 +66,11 @@ impl StreamManager {
         batch_map: HashMap<Pubkey, usize>,
     ) {
         let chunks = chunk_accounts(accounts);
+        info!(
+            "Creating {} streams to watch {} accounts",
+            chunks.len(),
+            accounts.len()
+        );
 
         for chunk in chunks {
             let config = LaserstreamConfig::new(
