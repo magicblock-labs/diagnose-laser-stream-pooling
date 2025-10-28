@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fs, io::Write, sync::Arc};
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use futures::future;
 use rand::Rng;
 use solana_rpc_client::rpc_client::RpcClient;
@@ -232,9 +232,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Fetching {TARGET_ACCOUNTS} random system program accounts from devnet..."
     );
 
-    let accounts =
-        fetch_random_accounts(client, TARGET_ACCOUNTS, &existing_accounts, &mut fetched_slots)
-            .await?;
+    let accounts = fetch_random_accounts(
+        client,
+        TARGET_ACCOUNTS,
+        &existing_accounts,
+        &mut fetched_slots,
+    )
+    .await?;
 
     save_fetched_slots(&mut fetched_slots);
 
