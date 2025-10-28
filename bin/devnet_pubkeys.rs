@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fs, io::Write, sync::Arc};
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures::future;
 use rand::Rng;
 use solana_rpc_client::rpc_client::RpcClient;
@@ -22,6 +22,7 @@ fn process_transaction(
     tx_data: &str,
     candidate_accounts: &mut HashSet<Pubkey>,
     system_program_id: &Pubkey,
+    existing_accounts: &HashSet<Pubkey>,
 ) {
     let tx_bytes = match BASE64.decode(tx_data.as_bytes()) {
         Ok(bytes) => bytes,
@@ -33,7 +34,9 @@ fn process_transaction(
     };
 
     for account_key in &transaction.message.account_keys {
-        if *account_key != *system_program_id {
+        if *account_key != *system_program_id
+            && !existing_accounts.contains(account_key)
+        {
             candidate_accounts.insert(*account_key);
             if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
                 break;
@@ -46,6 +49,7 @@ fn process_block(
     block: solana_transaction_status::UiConfirmedBlock,
     candidate_accounts: &mut HashSet<Pubkey>,
     system_program_id: &Pubkey,
+    existing_accounts: &HashSet<Pubkey>,
 ) {
     if let Some(transactions) = block.transactions {
         for tx in transactions {
@@ -54,6 +58,7 @@ fn process_block(
                     &tx_data,
                     candidate_accounts,
                     system_program_id,
+                    existing_accounts,
                 );
                 if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
                     break;
@@ -66,6 +71,7 @@ fn process_block(
 async fn fetch_random_accounts(
     client: Arc<RpcClient>,
     count: usize,
+    existing_accounts: &HashSet<Pubkey>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut candidate_accounts = HashSet::new();
     let system_program_id = system_program::id();
@@ -83,7 +89,7 @@ async fn fetch_random_accounts(
 
     let mut rng = rand::thread_rng();
     let mut slots_to_fetch = HashSet::new();
-    let min_slot = current_slot.saturating_sub(500_000);
+    let min_slot = current_slot.saturating_sub(5_000_000);
     while slots_to_fetch.len() < 1_000 {
         let random_slot = rng.gen_range(min_slot..=current_slot);
         slots_to_fetch.insert(random_slot);
@@ -114,13 +120,18 @@ async fn fetch_random_accounts(
         .filter_map(|r| r.ok())
         .filter_map(|r| r.ok())
     {
-        process_block(block, &mut candidate_accounts, &system_program_id);
+        process_block(
+            block,
+            &mut candidate_accounts,
+            &system_program_id,
+            existing_accounts,
+        );
         if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
             break;
         }
     }
 
-    // Now filter to only accounts owned by system program
+    // Now filter to only accounts owned by system program and not already existing
     let candidate_vec: Vec<Pubkey> = candidate_accounts.into_iter().collect();
     let mut system_accounts = Vec::new();
 
@@ -128,7 +139,9 @@ async fn fetch_random_accounts(
         let accounts = client.get_multiple_accounts(chunk)?;
         for (i, account) in accounts.iter().enumerate() {
             if let Some(acc) = account {
-                if acc.owner == system_program_id {
+                if acc.owner == system_program_id
+                    && !existing_accounts.contains(&chunk[i])
+                {
                     system_accounts.push(chunk[i].to_string());
                     if system_accounts.len() >= count {
                         break;
@@ -142,6 +155,21 @@ async fn fetch_random_accounts(
     }
 
     Ok(system_accounts)
+}
+
+fn load_existing_accounts() -> HashSet<Pubkey> {
+    let mut existing = HashSet::new();
+    if let Ok(content) = fs::read_to_string("./data/accounts.txt") {
+        for line in content.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                if let Ok(pubkey) = line.parse::<Pubkey>() {
+                    existing.insert(pubkey);
+                }
+            }
+        }
+    }
+    existing
 }
 
 fn find_next_filename(base_dir: &str) -> String {
@@ -163,18 +191,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_url = format!("{HELIUS_DEVNET_URL}/?api-key={api_key}");
     let client = Arc::new(RpcClient::new(rpc_url));
 
+    let existing_accounts = load_existing_accounts();
+    println!("Loaded {} existing accounts", existing_accounts.len());
+
     println!(
         "Fetching {TARGET_ACCOUNTS} random system program accounts from devnet..."
     );
 
-    let accounts = fetch_random_accounts(client, TARGET_ACCOUNTS).await?;
+    let accounts =
+        fetch_random_accounts(client, TARGET_ACCOUNTS, &existing_accounts)
+            .await?;
 
     fs::create_dir_all("./data")?;
     let output_file = find_next_filename("./data");
 
     let mut file = fs::File::create(&output_file)?;
     for account in &accounts {
-        writeln!(file, "{account}")?;
+        writeln!(file, "{}", account)?;
     }
 
     println!(
