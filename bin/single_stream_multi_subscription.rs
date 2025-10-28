@@ -32,9 +32,9 @@ const DIVIDER: usize = 1;
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
 const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
-const TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
-const MAX_ACCOUNTS_PER_STREAM: usize = 2_000;
+const MAX_ACCOUNTS_PER_STREAM: usize = 1_000;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -280,15 +280,13 @@ fn read_pubkeys_from_file(
 }
 
 fn add_subscriptions(request: &mut SubscribeRequest, pubkeys: &[Pubkey]) {
-    for pubkey in pubkeys {
-        request.accounts.insert(
-            format!("account_{pubkey}"),
-            SubscribeRequestFilterAccounts {
-                account: vec![pubkey.to_string()],
-                ..Default::default()
-            },
-        );
-    }
+    request.accounts.insert(
+        "accounts".to_string(),
+        SubscribeRequestFilterAccounts {
+            account: pubkeys.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        },
+    );
 }
 
 async fn send_transactions_to_accounts(
@@ -654,7 +652,7 @@ fn check_accounts_for_rent(
 
 fn chunk_accounts(accounts: &[Pubkey]) -> Vec<Vec<Pubkey>> {
     accounts
-        .chunks(MAX_ACCOUNTS_PER_STREAM - 1)
+        .chunks(MAX_ACCOUNTS_PER_STREAM)
         .map(|chunk| chunk.to_vec())
         .collect()
 }
