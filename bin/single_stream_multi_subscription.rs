@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rand::seq::SliceRandom;
+
 use futures::StreamExt;
 use helius_laserstream::{
     grpc::{SubscribeRequest, SubscribeRequestFilterAccounts, SubscribeUpdate},
@@ -43,8 +45,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_url = format!("https://devnet.helius-rpc.com/?api-key={api_key}");
 
     info!("Reading pubkeys from {}", ACCOUNTS_FILE);
-    let all_pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
+    let mut all_pubkeys =
+        read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
     info!("Read {} pubkeys", all_pubkeys.len());
+
+    info!("Shuffling accounts...");
+    let mut rng = rand::thread_rng();
+    all_pubkeys.shuffle(&mut rng);
+    info!("Accounts shuffled");
 
     let first_batch: Vec<Pubkey> =
         all_pubkeys.iter().take(BATCH_SIZE).copied().collect();
@@ -52,11 +60,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         all_pubkeys.iter().skip(BATCH_SIZE).copied().collect();
 
     let mut batch_map = HashMap::new();
+    let mut tx_map = HashMap::new();
     for (i, pubkey) in all_pubkeys.iter().enumerate() {
         let batch = if i < BATCH_SIZE { 1 } else { 2 };
+        let tx_idx = i / TRANSFERS_PER_TX;
         batch_map.insert(*pubkey, batch);
+        tx_map.insert(*pubkey, (tx_idx, batch));
     }
 
+    let tx_sig_map = Arc::new(Mutex::new(HashMap::new()));
     let updated_accounts = Arc::new(Mutex::new(HashSet::new()));
     let updated_count = Arc::new(AtomicUsize::new(0));
     let subscribed_accounts = Arc::new(Mutex::new(HashSet::new()));
@@ -111,14 +123,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Sending {} transactions",
         first_batch.len() / TRANSFERS_PER_TX
     );
-    send_transactions_to_accounts(&rpc_url, &first_batch).await?;
+    send_transactions_to_accounts(
+        &rpc_url,
+        &first_batch,
+        Arc::clone(&tx_sig_map),
+    )
+    .await?;
     info!("Sent {} transactions", first_batch.len() / TRANSFERS_PER_TX);
 
     info!(
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
-    wait_for_updates(&updated_accounts, &first_batch, &batch_map)?;
+    wait_for_updates(
+        &updated_accounts,
+        &first_batch,
+        &batch_map,
+        &tx_map,
+        &tx_sig_map,
+    )?;
 
     info!("\n✅ Phase 1 complete! All {} accounts updated", BATCH_SIZE);
 
@@ -211,13 +234,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Sending total {} transactions",
         subscribed_pubkeys.len() / TRANSFERS_PER_TX
     );
-    send_transactions_to_accounts(&rpc_url, &subscribed_pubkeys).await?;
+    send_transactions_to_accounts(
+        &rpc_url,
+        &subscribed_pubkeys,
+        Arc::clone(&tx_sig_map),
+    )
+    .await?;
 
     info!(
         "\n=== Waiting for updates (timeout: {}s) ===",
         TIMEOUT_DURATION.as_secs()
     );
-    wait_for_updates(&updated_accounts, &subscribed_pubkeys, &batch_map)?;
+    wait_for_updates(
+        &updated_accounts,
+        &subscribed_pubkeys,
+        &batch_map,
+        &tx_map,
+        &tx_sig_map,
+    )?;
 
     info!(
         "\n✅ Phase 2 complete! All {} accounts updated",
@@ -260,6 +294,7 @@ fn add_subscriptions(request: &mut SubscribeRequest, pubkeys: &[Pubkey]) {
 async fn send_transactions_to_accounts(
     rpc_url: &str,
     pubkeys: &[Pubkey],
+    tx_sig_map: Arc<Mutex<HashMap<usize, String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rpc_client = Arc::new(RpcClient::new_with_commitment(
         rpc_url.to_string(),
@@ -336,14 +371,20 @@ async fn send_transactions_to_accounts(
                 let rpc_client = Arc::clone(&rpc_client);
                 let tx = tx.clone();
                 let chunk_pubkeys = chunks[start_tx + i].to_vec();
+                let tx = tx.clone();
+                let tx_sig_map = Arc::clone(&tx_sig_map);
                 tokio::spawn(async move {
+                    let tx_idx = start_tx + i;
+                    let tx_sig = tx.signatures[0].to_string();
+                    tx_sig_map.lock().unwrap().insert(tx_idx, tx_sig);
+
                     match tokio::task::spawn_blocking(move || {
                         rpc_client.send_and_confirm_transaction(&tx)
                     })
                     .await
                     {
                         Ok(send_result) => match send_result {
-                            Ok(sig) => Ok((start_tx + i, sig)),
+                            Ok(sig) => Ok((tx_idx, sig)),
                             Err(e) => Err((
                                 start_tx + i,
                                 Box::new(e)
@@ -433,6 +474,8 @@ fn wait_for_updates(
     updated_accounts: &Arc<Mutex<HashSet<Pubkey>>>,
     expected_pubkeys: &[Pubkey],
     batch_map: &HashMap<Pubkey, usize>,
+    tx_map: &HashMap<Pubkey, (usize, usize)>,
+    tx_sig_map: &Arc<Mutex<HashMap<usize, String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let expected_count = expected_pubkeys.len();
@@ -472,11 +515,36 @@ fn wait_for_updates(
                 trace!("  {} (batch {})", pubkey, batch);
             }
 
-            debug!("Missing {} account updates", missing.len());
+            // Group missing updates by transaction signature
+            let sig_map = tx_sig_map.lock().unwrap();
+            let mut sig_to_accounts: HashMap<String, Vec<&Pubkey>> =
+                HashMap::new();
             for pubkey in missing.iter() {
-                let batch = batch_map.get(pubkey).unwrap();
-                debug!("  Missing {} (batch {})", pubkey, batch);
+                let (tx_idx, _) = tx_map.get(pubkey).unwrap();
+                let sig = sig_map
+                    .get(tx_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                sig_to_accounts
+                    .entry(sig)
+                    .or_insert_with(Vec::new)
+                    .push(pubkey);
             }
+
+            let mut log_message =
+                format!("Missing {} account updates:\n", missing.len());
+            for (sig, accounts) in sig_to_accounts.iter() {
+                log_message.push_str(&format!(
+                    "Missed Updates for {} ({} accounts):\n",
+                    sig,
+                    accounts.len()
+                ));
+                for pubkey in accounts {
+                    log_message.push_str(&format!("  {}\n", pubkey));
+                }
+            }
+            debug!("{}", log_message.trim_end());
 
             return Err(format!(
                 "Timeout waiting for account updates. Expected {}, got {}",
