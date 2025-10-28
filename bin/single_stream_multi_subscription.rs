@@ -34,6 +34,7 @@ const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
 const MAX_ACCOUNTS_PER_STREAM: usize = 2_000;
+const SUBSCRIBE_THROTTLE_MS: u64 = 200;
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
 const PARALLEL_CHUNK_SIZE: usize = 100;
 
@@ -56,7 +57,7 @@ impl StreamManager {
         }
     }
 
-    fn subscribe_to_accounts(
+    async fn subscribe_to_accounts(
         &mut self,
         api_key: &str,
         accounts: &[Pubkey],
@@ -72,7 +73,15 @@ impl StreamManager {
             accounts.len()
         );
 
-        for chunk in chunks {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if idx > 0 {
+                debug!("Waiting 1 second before subscribing to next batch...");
+                tokio::time::sleep(Duration::from_millis(
+                    SUBSCRIBE_THROTTLE_MS,
+                ))
+                .await;
+            }
+
             let config = LaserstreamConfig::new(
                 "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
                 api_key.to_string(),
@@ -228,14 +237,16 @@ async fn run_phase_one(
 ) -> Result<(), Box<dyn std::error::Error>> {
     info!("\n=== Phase 1: Subscribe to first {BATCH_SIZE} accounts ===");
 
-    stream_manager.subscribe_to_accounts(
-        api_key,
-        first_batch,
-        Arc::clone(&state.subscribed_accounts),
-        Arc::clone(&state.updated_accounts),
-        Arc::clone(&state.updated_count),
-        batch_map.clone(),
-    );
+    stream_manager
+        .subscribe_to_accounts(
+            api_key,
+            first_batch,
+            Arc::clone(&state.subscribed_accounts),
+            Arc::clone(&state.updated_accounts),
+            Arc::clone(&state.updated_count),
+            batch_map.clone(),
+        )
+        .await;
 
     info!("Subscribed to {} accounts", first_batch.len());
 
@@ -271,14 +282,17 @@ async fn run_phase_two(
         .await?;
 
     if !remaining.is_empty() {
-        config.stream_manager.subscribe_to_accounts(
-            config.api_key,
-            &remaining,
-            Arc::clone(&config.state.subscribed_accounts),
-            Arc::clone(&config.state.updated_accounts),
-            Arc::clone(&config.state.updated_count),
-            config.batch_map.clone(),
-        );
+        config
+            .stream_manager
+            .subscribe_to_accounts(
+                config.api_key,
+                &remaining,
+                Arc::clone(&config.state.subscribed_accounts),
+                Arc::clone(&config.state.updated_accounts),
+                Arc::clone(&config.state.updated_count),
+                config.batch_map.clone(),
+            )
+            .await;
     }
 
     config.state.reset_updates();
