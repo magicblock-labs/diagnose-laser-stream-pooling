@@ -16,7 +16,7 @@ use solana_transaction_status::{
 
 const HELIUS_DEVNET_URL: &str = "https://devnet.helius-rpc.com";
 const TARGET_ACCOUNTS: usize = 10_000;
-const CANDIDATE_ACCOUNTS: usize = 1_000_000;
+const CANDIDATE_ACCOUNTS: usize = 5_000_000;
 
 fn process_transaction(
     tx_data: &str,
@@ -68,10 +68,34 @@ fn process_block(
     }
 }
 
+fn load_fetched_slots() -> HashSet<u64> {
+    let mut slots = HashSet::new();
+    if let Ok(content) = fs::read_to_string("./data/fetched_slots.txt") {
+        for line in content.lines() {
+            if let Ok(slot) = line.trim().parse::<u64>() {
+                slots.insert(slot);
+            }
+        }
+    }
+    slots
+}
+
+fn save_fetched_slots(slots: &mut HashSet<u64>) {
+    // Load existing slots to avoid overwriting concurrent additions
+    let existing = load_fetched_slots();
+    slots.extend(existing);
+    let mut content = String::new();
+    for slot in slots.iter() {
+        content.push_str(&format!("{}\n", slot));
+    }
+    let _ = fs::write("./data/fetched_slots.txt", content);
+}
+
 async fn fetch_random_accounts(
     client: Arc<RpcClient>,
     count: usize,
     existing_accounts: &HashSet<Pubkey>,
+    fetched_slots: &mut HashSet<u64>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut candidate_accounts = HashSet::new();
     let system_program_id = system_program::id();
@@ -89,10 +113,12 @@ async fn fetch_random_accounts(
 
     let mut rng = rand::thread_rng();
     let mut slots_to_fetch = HashSet::new();
-    let min_slot = current_slot.saturating_sub(5_000_000);
-    while slots_to_fetch.len() < 1_000 {
+    let min_slot = current_slot.saturating_sub(50_000_000);
+    while slots_to_fetch.len() < 8_000 {
         let random_slot = rng.gen_range(min_slot..=current_slot);
-        slots_to_fetch.insert(random_slot);
+        if !fetched_slots.contains(&random_slot) {
+            slots_to_fetch.insert(random_slot);
+        }
     }
     let slots_to_fetch: Vec<u64> = slots_to_fetch.into_iter().collect();
 
@@ -104,7 +130,7 @@ async fn fetch_random_accounts(
     );
 
     let mut futures = Vec::new();
-    for slot in slots_to_fetch {
+    for &slot in &slots_to_fetch {
         let client_clone = Arc::clone(&client);
         let config_clone = config;
         let future = tokio::task::spawn_blocking(move || {
@@ -129,6 +155,11 @@ async fn fetch_random_accounts(
         if candidate_accounts.len() >= CANDIDATE_ACCOUNTS {
             break;
         }
+    }
+
+    // Mark these slots as fetched
+    for &slot in &slots_to_fetch {
+        fetched_slots.insert(slot);
     }
 
     // Now filter to only accounts owned by system program and not already existing
@@ -194,13 +225,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let existing_accounts = load_existing_accounts();
     println!("Loaded {} existing accounts", existing_accounts.len());
 
+    let mut fetched_slots = load_fetched_slots();
+    println!("Loaded {} previously fetched slots", fetched_slots.len());
+
     println!(
         "Fetching {TARGET_ACCOUNTS} random system program accounts from devnet..."
     );
 
     let accounts =
-        fetch_random_accounts(client, TARGET_ACCOUNTS, &existing_accounts)
+        fetch_random_accounts(client, TARGET_ACCOUNTS, &existing_accounts, &mut fetched_slots)
             .await?;
+
+    save_fetched_slots(&mut fetched_slots);
 
     fs::create_dir_all("./data")?;
     let output_file = find_next_filename("./data");

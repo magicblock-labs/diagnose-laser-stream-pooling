@@ -1,3 +1,4 @@
 *
 !.gitignore
 !accounts.txt
+!fetched_slots.txt
