@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
     str::FromStr,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -30,7 +29,7 @@ use solana_sdk_ids::system_program;
 
 const DIVIDER: usize = 1;
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
-const TOTAL_ACCOUNTS: usize = 10_000 / DIVIDER;
+const TOTAL_ACCOUNTS: usize = 60_000 / DIVIDER;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
@@ -299,7 +298,7 @@ async fn send_transactions_to_accounts(
         CommitmentConfig::confirmed(),
     ));
 
-    let payer_keypair = load_keypair()?;
+    let payer_keypair = Arc::new(load_keypair()?);
     debug!("Using payer: {}", payer_keypair.pubkey());
 
     let balance = rpc_client.get_balance(&payer_keypair.pubkey())?;
@@ -334,7 +333,7 @@ async fn send_transactions_to_accounts(
 
         let transaction = Transaction::new_with_payer(
             &instructions,
-            Some(&payer_keypair.pubkey()),
+            Some(&payer_keypair.as_ref().pubkey()),
         );
         transactions.push(transaction);
     }
@@ -359,7 +358,7 @@ async fn send_transactions_to_accounts(
 
         // Sign transactions in this chunk
         for tx in tx_chunk.iter_mut() {
-            tx.sign(&[&payer_keypair], recent_blockhash);
+            tx.sign(&[payer_keypair.as_ref()], recent_blockhash);
         }
 
         let futures: Vec<_> = tx_chunk
@@ -367,14 +366,15 @@ async fn send_transactions_to_accounts(
             .enumerate()
             .map(|(i, tx)| {
                 let rpc_client = Arc::clone(&rpc_client);
+                let payer_keypair = Arc::clone(&payer_keypair);
                 let tx = tx.clone();
                 let chunk_pubkeys = chunks[start_tx + i].to_vec();
-                let tx = tx.clone();
                 let tx_sig_map = Arc::clone(&tx_sig_map);
                 tokio::spawn(async move {
                     let tx_idx = start_tx + i;
                     let tx_sig = tx.signatures[0].to_string();
                     tx_sig_map.lock().unwrap().insert(tx_idx, tx_sig);
+                    let rpc_client_clone = Arc::clone(&rpc_client);
 
                     match tokio::task::spawn_blocking(move || {
                         rpc_client.send_and_confirm_transaction(&tx)
@@ -383,12 +383,95 @@ async fn send_transactions_to_accounts(
                     {
                         Ok(send_result) => match send_result {
                             Ok(sig) => Ok((tx_idx, sig)),
-                            Err(e) => Err((
-                                start_tx + i,
-                                Box::new(e)
-                                    as Box<dyn std::error::Error + Send>,
-                                chunk_pubkeys,
-                            )),
+                            Err(e) => {
+                                let err_msg = e.to_string();
+                                if err_msg.contains("Transaction simulation failed")
+                                    && err_msg.contains("account")
+                                    && err_msg.contains("with insufficient funds for rent")
+                                {
+                                    warn!("Detected insufficient rent error for transaction {}. Resending with adjusted transfers...", tx_idx);
+                                    // Build new instructions
+                                    let mut new_instructions = Vec::new();
+                                    for pubkey in &chunk_pubkeys {
+                                        let sdk_pubkey = solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
+                                        match rpc_client_clone.get_balance(&sdk_pubkey) {
+                                            Ok(balance) => {
+                                                let lamports_to_transfer = if balance < MIN_RENT_EXEMPT_BALANCE {
+                                                    MIN_RENT_EXEMPT_BALANCE - balance
+                                                } else {
+                                                    1
+                                                };
+                                                let transfer_ix = Instruction {
+                                                    program_id: system_program::ID,
+                                                    accounts: vec![
+                                                        AccountMeta::new(payer_keypair.as_ref().pubkey(), true),
+                                                        AccountMeta::new(sdk_pubkey, false),
+                                                    ],
+                                                    data: bincode::serialize(&(2_u32, lamports_to_transfer)).unwrap(),
+                                                };
+                                                new_instructions.push(transfer_ix);
+                                            }
+                                            Err(balance_err) => {
+                                                error!("Failed to get balance for {}: {}", pubkey, balance_err);
+                                                let transfer_ix = Instruction {
+                                                program_id: system_program::ID,
+                                                accounts: vec![
+                                                AccountMeta::new(payer_keypair.as_ref().pubkey(), true),
+                                                AccountMeta::new(sdk_pubkey, false),
+                                                ],
+                                                data: bincode::serialize(&(2_u32, MIN_RENT_EXEMPT_BALANCE)).unwrap(),
+                                                };
+                                                new_instructions.push(transfer_ix);
+                                            }
+                                        }
+                                    }
+                                    // Build new transaction
+                                    let mut new_transaction = Transaction::new_with_payer(
+                                        &new_instructions,
+                                        Some(&payer_keypair.as_ref().pubkey()),
+                                    );
+                                    match rpc_client_clone.get_latest_blockhash() {
+                                        Ok(recent_blockhash) => {
+                                            new_transaction.sign(&[payer_keypair.as_ref()], recent_blockhash);
+                                            let rpc_client_resend = Arc::clone(&rpc_client_clone);
+                                            // Resend
+                                            match tokio::task::spawn_blocking(move || {
+                                                rpc_client_resend.send_and_confirm_transaction(&new_transaction)
+                                            })
+                                            .await
+                                            {
+                                                Ok(resend_result) => match resend_result {
+                                                    Ok(new_sig) => {
+                                                        info!("Resent transaction {} with signature {}", tx_idx, new_sig);
+                                                        Ok((tx_idx, new_sig))
+                                                    }
+                                                    Err(resend_err) => Err((
+                                                        tx_idx,
+                                                        Box::new(resend_err) as Box<dyn std::error::Error + Send>,
+                                                        chunk_pubkeys,
+                                                    )),
+                                                },
+                                                Err(resend_join_err) => Err((
+                                                    tx_idx,
+                                                    Box::new(resend_join_err) as Box<dyn std::error::Error + Send>,
+                                                    chunk_pubkeys,
+                                                )),
+                                            }
+                                        }
+                                        Err(blockhash_err) => Err((
+                                            tx_idx,
+                                            Box::new(blockhash_err) as Box<dyn std::error::Error + Send>,
+                                            chunk_pubkeys,
+                                        )),
+                                    }
+                                } else {
+                                    Err((
+                                        tx_idx,
+                                        Box::new(e) as Box<dyn std::error::Error + Send>,
+                                        chunk_pubkeys,
+                                    ))
+                                }
+                            },
                         },
                         Err(join_err) => Err((
                             start_tx + i,
@@ -403,8 +486,6 @@ async fn send_transactions_to_accounts(
 
         let results = futures::future::join_all(futures).await;
 
-        let mut bad_accounts = Vec::new();
-
         for result in results {
             match result {
                 Ok(Ok((idx, sig))) => {
@@ -417,45 +498,11 @@ async fn send_transactions_to_accounts(
                         );
                     }
                 }
-                Ok(Err((idx, e, affected_pubkeys))) => {
-                    let err_msg = e.to_string();
-                    error!("Transaction {} failed: {}", idx, err_msg);
-
-                    if err_msg.contains("Transaction simulation failed")
-                        && err_msg.contains("account")
-                        && err_msg.contains("with insufficient funds for rent")
-                    {
-                        warn!("Detected insufficient rent error. Checking affected accounts...");
-                        bad_accounts.extend(affected_pubkeys);
-                    }
+                Ok(Err((idx, e, _))) => {
+                    error!("Transaction {} failed: {}", idx, e);
                 }
                 Err(e) => {
                     error!("Spawn error: {}", e);
-                }
-            }
-        }
-
-        if !bad_accounts.is_empty() {
-            match check_accounts_for_rent(&rpc_client, &bad_accounts) {
-                Ok(insufficient) => {
-                    if !insufficient.is_empty() {
-                        warn!(
-                            "Found {} accounts with insufficient rent balance",
-                            insufficient.len()
-                        );
-                        if let Err(e) = remove_accounts_from_file(
-                            ACCOUNTS_FILE,
-                            &insufficient,
-                        ) {
-                            error!(
-                                "Failed to remove accounts from file: {}",
-                                e
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to check account balances: {}", e);
                 }
             }
         }
@@ -616,39 +663,7 @@ fn handle_account_update(
 
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
 
-fn check_accounts_for_rent(
-    rpc_client: &RpcClient,
-    pubkeys: &[Pubkey],
-) -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
-    let mut insufficient_accounts = Vec::new();
 
-    info!(
-        "Checking {} accounts for sufficient rent balance...",
-        pubkeys.len()
-    );
-
-    for pubkey in pubkeys {
-        let sdk_pubkey =
-            solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
-
-        match rpc_client.get_balance(&sdk_pubkey) {
-            Ok(balance) => {
-                if balance < MIN_RENT_EXEMPT_BALANCE {
-                    warn!(
-                        "Account {} has insufficient balance: {} lamports (minimum: {})",
-                        pubkey, balance, MIN_RENT_EXEMPT_BALANCE
-                    );
-                    insufficient_accounts.push(*pubkey);
-                }
-            }
-            Err(e) => {
-                error!("Failed to get balance for {}: {}", pubkey, e);
-            }
-        }
-    }
-
-    Ok(insufficient_accounts)
-}
 
 fn chunk_accounts(accounts: &[Pubkey]) -> Vec<Vec<Pubkey>> {
     accounts
@@ -704,42 +719,4 @@ fn create_request_for_accounts(accounts: &[Pubkey]) -> SubscribeRequest {
     request
 }
 
-fn remove_accounts_from_file(
-    path: &str,
-    accounts_to_remove: &[Pubkey],
-) -> Result<(), Box<dyn std::error::Error>> {
-    if accounts_to_remove.is_empty() {
-        return Ok(());
-    }
 
-    info!(
-        "Removing {} accounts from {}",
-        accounts_to_remove.len(),
-        path
-    );
-
-    let content = fs::read_to_string(path)?;
-    let remove_set: HashSet<String> =
-        accounts_to_remove.iter().map(|p| p.to_string()).collect();
-
-    let remaining_lines: Vec<String> = content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && !remove_set.contains(trimmed)
-        })
-        .map(|s| s.to_string())
-        .collect();
-
-    let mut file = fs::File::create(path)?;
-    for line in remaining_lines {
-        writeln!(file, "{line}")?;
-    }
-
-    info!(
-        "Successfully removed {} accounts from {}",
-        accounts_to_remove.len(),
-        path
-    );
-    Ok(())
-}
