@@ -9,6 +9,8 @@ use laser_test::{
 };
 
 const SUBSCRIPTION_THROTTLE_MS: u64 = 10;
+const TOTAL_ACCOUNTS: usize = 10_000;
+const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,9 +21,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rpc_url = format!("https://devnet.helius-rpc.com/?api-key={api_key}");
 
     // Load and prepare accounts
-    let all_pubkeys = load_and_shuffle_accounts()?;
-    let (first_batch, second_batch) = split_into_batches(&all_pubkeys);
-    let (batch_map, tx_map) = create_account_maps(&all_pubkeys);
+    let all_pubkeys = load_and_shuffle_accounts(TOTAL_ACCOUNTS)?;
+    let (first_batch, second_batch) = split_into_batches(&all_pubkeys, BATCH_SIZE);
+    let (batch_map, tx_map) = create_account_maps(&all_pubkeys, BATCH_SIZE);
 
     // Create LaserClient
     let config = LaserClientConfig {

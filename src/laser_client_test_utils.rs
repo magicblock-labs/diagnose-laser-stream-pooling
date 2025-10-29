@@ -23,8 +23,6 @@ use tokio::sync::mpsc;
 use crate::laser_client::SubscriptionUpdate;
 
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
-const TOTAL_ACCOUNTS: usize = 10_000;
-const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
@@ -65,10 +63,9 @@ impl SharedState {
     }
 }
 
-pub fn load_and_shuffle_accounts(
-) -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
+pub fn load_and_shuffle_accounts(total_accounts: usize) -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
     info!("Reading pubkeys from {ACCOUNTS_FILE}");
-    let mut pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
+    let mut pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, total_accounts)?;
     info!("Read {} pubkeys", pubkeys.len());
 
     info!("Shuffling accounts...");
@@ -78,20 +75,21 @@ pub fn load_and_shuffle_accounts(
     Ok(pubkeys)
 }
 
-pub fn split_into_batches(pubkeys: &[Pubkey]) -> (Vec<Pubkey>, Vec<Pubkey>) {
-    let first_batch = pubkeys.iter().take(BATCH_SIZE).copied().collect();
-    let second_batch = pubkeys.iter().skip(BATCH_SIZE).copied().collect();
+pub fn split_into_batches(pubkeys: &[Pubkey], batch_size: usize) -> (Vec<Pubkey>, Vec<Pubkey>) {
+    let first_batch = pubkeys.iter().take(batch_size).copied().collect();
+    let second_batch = pubkeys.iter().skip(batch_size).copied().collect();
     (first_batch, second_batch)
 }
 
 pub fn create_account_maps(
     pubkeys: &[Pubkey],
+    batch_size: usize,
 ) -> (HashMap<Pubkey, usize>, HashMap<Pubkey, (usize, usize)>) {
     let mut batch_map = HashMap::new();
     let mut tx_map = HashMap::new();
 
     for (i, pubkey) in pubkeys.iter().enumerate() {
-        let batch = if i < BATCH_SIZE { 1 } else { 2 };
+        let batch = if i < batch_size { 1 } else { 2 };
         let tx_idx = i / TRANSFERS_PER_TX;
         batch_map.insert(*pubkey, batch);
         tx_map.insert(*pubkey, (tx_idx, batch));
