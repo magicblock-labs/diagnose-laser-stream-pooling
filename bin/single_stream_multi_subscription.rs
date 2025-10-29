@@ -75,7 +75,7 @@ impl StreamManager {
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
             if idx > 0 {
-                debug!("Waiting 1 second before subscribing to next batch...");
+                debug!("Waiting {SUBSCRIBE_THROTTLE_MS}ms before subscribing to next batch...");
                 tokio::time::sleep(Duration::from_millis(
                     SUBSCRIBE_THROTTLE_MS,
                 ))
