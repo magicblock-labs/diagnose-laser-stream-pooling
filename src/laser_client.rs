@@ -9,6 +9,7 @@ use log::*;
 use solana_pubkey::Pubkey;
 use solana_sdk::{account::Account, clock::Slot};
 use tokio::sync::{mpsc, Mutex};
+use tokio::time;
 
 #[derive(Debug, Clone)]
 pub struct SubscriptionUpdate {
@@ -26,6 +27,7 @@ pub struct LaserClientConfig {
     pub url: String,
     pub api_key: String,
     pub max_accounts_per_stream: usize,
+    pub subscription_throttle_ms: u64,
 }
 
 impl Default for LaserClientConfig {
@@ -34,6 +36,7 @@ impl Default for LaserClientConfig {
             url: String::new(),
             api_key: String::new(),
             max_accounts_per_stream: 2_000,
+            subscription_throttle_ms: 0, // No throttling by default
         }
     }
 }
@@ -111,6 +114,7 @@ pub struct LaserClient {
     streams: Arc<Mutex<Vec<StreamInfo>>>,
     update_sender: mpsc::UnboundedSender<SubscriptionUpdate>,
     subscribed_accounts: Arc<Mutex<HashSet<Pubkey>>>,
+    subscription_count: std::sync::atomic::AtomicUsize,
 }
 
 impl LaserClient {
@@ -125,10 +129,23 @@ impl LaserClient {
             streams: Arc::new(Mutex::new(Vec::new())),
             update_sender,
             subscribed_accounts: Arc::new(Mutex::new(HashSet::new())),
+            subscription_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub async fn add_sub(&mut self, pubkey: Pubkey) -> Result<()> {
+        // Implement throttling if configured
+        if self.config.subscription_throttle_ms > 0 {
+            let current_count = self.subscription_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            // Log progress periodically
+            if current_count % 100 == 0 {
+                debug!("Processed {current_count} subscription requests");
+            }
+
+            time::sleep(std::time::Duration::from_millis(self.config.subscription_throttle_ms)).await;
+        }
+
         trace!("Adding subscription for account {pubkey}");
 
         let mut subscribed = self.subscribed_accounts.lock().await;
@@ -187,7 +204,7 @@ impl LaserClient {
         }
 
         // No existing stream has capacity, create a new one
-        debug!("None of the {} existing streams has capacity - creating new stream", stream_count);
+        debug!("None of the {stream_count} existing streams has capacity - creating new stream");
 
         let accounts = vec![pubkey];
         let request = create_subscribe_request(&accounts);

@@ -1,11 +1,14 @@
-
-
 use helius_laserstream::LaserstreamConfig;
 use log::*;
 use solana_pubkey::Pubkey;
 use tokio::sync::mpsc;
 
-use laser_test::{laser_client::{LaserClient, LaserClientConfig, SubscriptionUpdate}, laser_client_test_utils::*};
+use laser_test::{
+    laser_client::{LaserClient, LaserClientConfig, SubscriptionUpdate},
+    laser_client_test_utils::*,
+};
+
+const SUBSCRIPTION_THROTTLE_MS: u64 = 10;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,11 +28,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         url: "https://laserstream-devnet-ewr.helius-rpc.com".to_string(),
         api_key: api_key.clone(),
         max_accounts_per_stream: 2_000,
+        subscription_throttle_ms: SUBSCRIPTION_THROTTLE_MS,
     };
-    let laserstream_config = LaserstreamConfig::new(config.url.clone(), config.api_key.clone());
+    let laserstream_config =
+        LaserstreamConfig::new(config.url.clone(), config.api_key.clone());
 
-    let (update_sender, update_receiver) = mpsc::unbounded_channel::<SubscriptionUpdate>();
-    let mut laser_client = LaserClient::new(config, laserstream_config, update_sender);
+    let (update_sender, update_receiver) =
+        mpsc::unbounded_channel::<SubscriptionUpdate>();
+    let mut laser_client =
+        LaserClient::new(config, laserstream_config, update_sender);
 
     // Start update listener
     let shared_state = SharedState::new();
@@ -40,7 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Phase 1: Subscribe to first batch of accounts one by one
-    info!("\n=== Phase 1: Subscribing to first {} accounts ===", first_batch.len());
+    info!(
+        "\n=== Phase 1: Subscribing to first {} accounts ===",
+        first_batch.len()
+    );
     for (i, pubkey) in first_batch.iter().enumerate() {
         if let Err(e) = laser_client.add_sub(*pubkey).await {
             error!("Failed to subscribe to account {pubkey}: {e}");
@@ -61,10 +71,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    info!("\n✅ Phase 1 complete! All {} accounts updated", first_batch.len());
+    info!(
+        "\n✅ Phase 1 complete! All {} accounts updated",
+        first_batch.len()
+    );
 
     // Phase 2: Subscribe to second batch of accounts one by one
-    info!("\n=== Phase 2: Subscribing to second {} accounts ===", second_batch.len());
+    info!(
+        "\n=== Phase 2: Subscribing to second {} accounts ===",
+        second_batch.len()
+    );
     for (i, pubkey) in second_batch.iter().enumerate() {
         if let Err(e) = laser_client.add_sub(*pubkey).await {
             error!("Failed to subscribe to account {pubkey}: {e}");
@@ -79,7 +95,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     shared_state.reset_updates();
 
     // Send transactions to all accounts and wait for updates
-    let all_subscribed: Vec<Pubkey> = first_batch.iter().chain(second_batch.iter()).copied().collect();
+    let all_subscribed: Vec<Pubkey> = first_batch
+        .iter()
+        .chain(second_batch.iter())
+        .copied()
+        .collect();
     send_and_wait_for_updates(
         &rpc_url,
         &all_subscribed,
@@ -89,7 +109,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    info!("\n✅ Phase 2 complete! All {} accounts updated", all_subscribed.len());
+    info!(
+        "\n✅ Phase 2 complete! All {} accounts updated",
+        all_subscribed.len()
+    );
 
     // Clean up
     update_listener.abort();

@@ -23,13 +23,14 @@ use tokio::sync::mpsc;
 use crate::laser_client::SubscriptionUpdate;
 
 const ACCOUNTS_FILE: &str = "./data/accounts.txt";
-const TOTAL_ACCOUNTS: usize = 60_000;
+const TOTAL_ACCOUNTS: usize = 10_000;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
 
-type TxResult = Result<(usize, solana_sdk::signature::Signature), TransactionError>;
+type TxResult =
+    Result<(usize, solana_sdk::signature::Signature), TransactionError>;
 type TransactionError = (usize, Box<dyn std::error::Error + Send>, Vec<Pubkey>);
 
 #[derive(Debug)]
@@ -48,8 +49,12 @@ impl Default for SharedState {
 impl SharedState {
     pub fn new() -> Self {
         Self {
-            tx_sig_map: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            updated_accounts: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
+            tx_sig_map: std::sync::Arc::new(std::sync::Mutex::new(
+                HashMap::new(),
+            )),
+            updated_accounts: std::sync::Arc::new(std::sync::Mutex::new(
+                HashSet::new(),
+            )),
             updated_count: std::sync::Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -60,7 +65,8 @@ impl SharedState {
     }
 }
 
-pub fn load_and_shuffle_accounts() -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
+pub fn load_and_shuffle_accounts(
+) -> Result<Vec<Pubkey>, Box<dyn std::error::Error>> {
     info!("Reading pubkeys from {ACCOUNTS_FILE}");
     let mut pubkeys = read_pubkeys_from_file(ACCOUNTS_FILE, TOTAL_ACCOUNTS)?;
     info!("Read {} pubkeys", pubkeys.len());
@@ -101,7 +107,10 @@ pub async fn send_and_wait_for_updates(
     tx_map: &HashMap<Pubkey, (usize, usize)>,
     state: &SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    info!("\n=== Sending transactions to {} accounts ===", pubkeys.len());
+    info!(
+        "\n=== Sending transactions to {} accounts ===",
+        pubkeys.len()
+    );
     info!("Sending {} transactions", pubkeys.len() / TRANSFERS_PER_TX);
 
     send_transactions_to_accounts(
@@ -112,7 +121,10 @@ pub async fn send_and_wait_for_updates(
     )
     .await?;
 
-    info!("\n=== Waiting for updates (timeout: {}s) ===", TIMEOUT_DURATION.as_secs());
+    info!(
+        "\n=== Waiting for updates (timeout: {}s) ===",
+        TIMEOUT_DURATION.as_secs()
+    );
 
     wait_for_updates(
         &state.updated_accounts,
@@ -236,8 +248,10 @@ fn read_pubkeys_from_file(
 }
 
 fn load_keypair() -> Result<Keypair, Box<dyn std::error::Error>> {
-    let keypair_path = std::env::var("SOLANA_KEYPAIR_PATH")
-        .unwrap_or_else(|_| format!("{}/.config/solana/id.json", std::env::var("HOME").unwrap()));
+    let keypair_path =
+        std::env::var("SOLANA_KEYPAIR_PATH").unwrap_or_else(|_| {
+            format!("{}/.config/solana/id.json", std::env::var("HOME").unwrap())
+        });
 
     let keypair_data = fs::read_to_string(&keypair_path)?;
     let keypair_bytes: Vec<u8> = serde_json::from_str(&keypair_data)?;
@@ -251,7 +265,8 @@ fn build_unsigned_transactions(
     chunks
         .iter()
         .map(|chunk| {
-            let instructions = create_transfer_instructions(chunk, payer_keypair);
+            let instructions =
+                create_transfer_instructions(chunk, payer_keypair);
             Transaction::new_with_payer(
                 &instructions,
                 Some(&payer_keypair.pubkey()),
@@ -275,7 +290,8 @@ fn create_transfer_instruction(
     payer_keypair: &std::sync::Arc<Keypair>,
     lamports: u64,
 ) -> Instruction {
-    let dest_pubkey = solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
+    let dest_pubkey =
+        solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
     Instruction {
         program_id: system_program::ID,
         accounts: vec![
@@ -321,7 +337,8 @@ async fn send_transactions_in_parallel(
             &tx_sig_map,
         );
 
-        let results: Vec<Result<TxResult, tokio::task::JoinError>> = join_all(futures).await;
+        let results: Vec<Result<TxResult, tokio::task::JoinError>> =
+            join_all(futures).await;
         process_transaction_results(results, total_txs);
     }
     Ok(())
@@ -391,7 +408,14 @@ async fn send_single_transaction(
     match result {
         Ok(Ok(sig)) => Ok((tx_idx, sig)),
         Ok(Err(e)) => {
-            handle_transaction_error(e, tx_idx, chunk_pubkeys, rpc_client, payer_keypair).await
+            handle_transaction_error(
+                e,
+                tx_idx,
+                chunk_pubkeys,
+                rpc_client,
+                payer_keypair,
+            )
+            .await
         }
         Err(join_err) => Err((
             tx_idx,
@@ -412,7 +436,13 @@ async fn handle_transaction_error(
         warn!(
             "Detected insufficient rent error for transaction {tx_idx}. Resending with adjusted transfers..."
         );
-        retry_with_adjusted_amounts(tx_idx, chunk_pubkeys, rpc_client, payer_keypair).await
+        retry_with_adjusted_amounts(
+            tx_idx,
+            chunk_pubkeys,
+            rpc_client,
+            payer_keypair,
+        )
+        .await
     } else {
         Err((
             tx_idx,
@@ -422,7 +452,9 @@ async fn handle_transaction_error(
     }
 }
 
-fn is_insufficient_rent_error(error: &solana_rpc_client_api::client_error::Error) -> bool {
+fn is_insufficient_rent_error(
+    error: &solana_rpc_client_api::client_error::Error,
+) -> bool {
     let err_msg = error.to_string();
     err_msg.contains("Transaction simulation failed")
         && err_msg.contains("account")
@@ -435,8 +467,15 @@ async fn retry_with_adjusted_amounts(
     rpc_client: std::sync::Arc<RpcClient>,
     payer_keypair: std::sync::Arc<Keypair>,
 ) -> TxResult {
-    let instructions = build_adjusted_instructions(&chunk_pubkeys, &rpc_client, &payer_keypair);
-    let mut new_transaction = Transaction::new_with_payer(&instructions, Some(&payer_keypair.pubkey()));
+    let instructions = build_adjusted_instructions(
+        &chunk_pubkeys,
+        &rpc_client,
+        &payer_keypair,
+    );
+    let mut new_transaction = Transaction::new_with_payer(
+        &instructions,
+        Some(&payer_keypair.pubkey()),
+    );
 
     let recent_blockhash = rpc_client.get_latest_blockhash().map_err(|e| {
         (
@@ -479,7 +518,8 @@ fn build_adjusted_instructions(
     chunk_pubkeys
         .iter()
         .map(|pubkey| {
-            let sdk_pubkey = solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
+            let sdk_pubkey =
+                solana_sdk::pubkey::Pubkey::new_from_array(pubkey.to_bytes());
             let lamports = calculate_required_lamports(&sdk_pubkey, rpc_client);
             create_transfer_instruction(pubkey, payer_keypair, lamports)
         })
@@ -491,7 +531,9 @@ fn calculate_required_lamports(
     rpc_client: &std::sync::Arc<RpcClient>,
 ) -> u64 {
     match rpc_client.get_balance(pubkey) {
-        Ok(balance) if balance < MIN_RENT_EXEMPT_BALANCE => MIN_RENT_EXEMPT_BALANCE - balance,
+        Ok(balance) if balance < MIN_RENT_EXEMPT_BALANCE => {
+            MIN_RENT_EXEMPT_BALANCE - balance
+        }
         Ok(_) => 1,
         Err(e) => {
             error!("Failed to get balance for {pubkey}: {e}");
@@ -500,12 +542,19 @@ fn calculate_required_lamports(
     }
 }
 
-fn process_transaction_results(results: Vec<Result<TxResult, tokio::task::JoinError>>, total_txs: usize) {
+fn process_transaction_results(
+    results: Vec<Result<TxResult, tokio::task::JoinError>>,
+    total_txs: usize,
+) {
     for result in results {
         match result {
             Ok(Ok((idx, _sig))) => {
                 if (idx + 1) % 100 == 0 || idx == total_txs - 1 {
-                    debug!("Sent {}/{} transactions (sig: {_sig})", idx + 1, total_txs);
+                    debug!(
+                        "Sent {}/{} transactions (sig: {_sig})",
+                        idx + 1,
+                        total_txs
+                    );
                 }
             }
             Ok(Err((idx, e, _))) => {
@@ -549,7 +598,10 @@ fn handle_timeout(
     .into())
 }
 
-fn log_updated_accounts(updated: &HashSet<Pubkey>, batch_map: &HashMap<Pubkey, usize>) {
+fn log_updated_accounts(
+    updated: &HashSet<Pubkey>,
+    batch_map: &HashMap<Pubkey, usize>,
+) {
     trace!("Updated accounts ({})", updated.len());
     for pubkey in updated.iter() {
         let batch = batch_map.get(pubkey).unwrap();
@@ -575,7 +627,8 @@ fn log_missing_accounts(
         sig_to_accounts.entry(sig).or_default().push(pubkey);
     }
 
-    let mut log_message = format!("Missing {} account updates:\n", missing.len());
+    let mut log_message =
+        format!("Missing {} account updates:\n", missing.len());
 
     for (sig, accounts) in sig_to_accounts.iter() {
         log_message.push_str(&format!(
