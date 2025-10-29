@@ -19,6 +19,10 @@ path = "bin/single_stream_multi_subscription.rs"
 name = "stream_client"
 path = "bin/stream_client.rs"
 
+[[bin]]
+name = "stream_pool"
+path = "bin/stream_pool.rs"
+
 [dependencies]
 helius-laserstream = { path = "../../wizard/laserstream-sdk/rust" }
 tokio = { version = "1", features = ["full"] }

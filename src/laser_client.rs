@@ -10,6 +10,7 @@ use solana_pubkey::Pubkey;
 use solana_sdk::{account::Account, clock::Slot};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time;
+use futures::stream::FuturesUnordered;
 
 #[derive(Debug, Clone)]
 pub struct SubscriptionUpdate {
@@ -112,10 +113,23 @@ pub struct LaserClient {
     config: LaserClientConfig,
     laserstream_config: LaserstreamConfig,
     streams: Arc<Mutex<Vec<StreamInfo>>>,
+    stream_sender: mpsc::UnboundedSender<StreamCommand>,
+    #[allow(dead_code)]
     update_sender: mpsc::UnboundedSender<SubscriptionUpdate>,
     subscribed_accounts: Arc<Mutex<HashSet<Pubkey>>>,
     subscription_count: std::sync::atomic::AtomicUsize,
 }
+
+enum StreamCommand {
+    AddStream {
+        stream: StreamType,
+        stream_id: usize,
+        accounts: Vec<Pubkey>,
+    },
+}
+
+type StreamType = std::pin::Pin<Box<dyn futures::Stream<Item = std::result::Result<SubscribeUpdate, Box<dyn std::error::Error + Send + Sync>>> + Send>>;
+type StreamResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 impl LaserClient {
     pub fn new(
@@ -123,14 +137,104 @@ impl LaserClient {
         laserstream_config: LaserstreamConfig,
         update_sender: mpsc::UnboundedSender<SubscriptionUpdate>,
     ) -> Self {
+        let (stream_sender, stream_receiver) = mpsc::unbounded_channel();
+        let subscribed_accounts = Arc::new(Mutex::new(HashSet::new()));
+
+        // Spawn the central stream listener task
+        Self::spawn_central_stream_listener(stream_receiver, update_sender.clone(), subscribed_accounts.clone());
+
         Self {
             config,
             laserstream_config,
             streams: Arc::new(Mutex::new(Vec::new())),
+            stream_sender,
             update_sender,
-            subscribed_accounts: Arc::new(Mutex::new(HashSet::new())),
+            subscribed_accounts,
             subscription_count: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn spawn_central_stream_listener(
+        mut command_receiver: mpsc::UnboundedReceiver<StreamCommand>,
+        update_sender: mpsc::UnboundedSender<SubscriptionUpdate>,
+        subscribed_accounts: Arc<Mutex<HashSet<Pubkey>>>,
+    ) {
+        tokio::spawn(async move {
+            let mut stream_futures = FuturesUnordered::new();
+
+            loop {
+                tokio::select! {
+                    // Handle new stream commands
+                    Some(command) = command_receiver.recv() => {
+                        match command {
+                            StreamCommand::AddStream { stream, stream_id, accounts } => {
+                                debug!("Adding stream {stream_id} with {} accounts to central listener", accounts.len());
+                                stream_futures.push(Self::process_stream(stream, stream_id, accounts, update_sender.clone(), subscribed_accounts.clone()));
+                            }
+                        }
+                    }
+
+                    // Process stream updates
+                    Some(result) = stream_futures.next() => {
+                        match result {
+                            Ok(_) => {
+                                debug!("Stream processing completed");
+                            }
+                            Err(e) => {
+                                error!("Stream processing error: {e}");
+                            }
+                        }
+                    }
+
+                    else => {
+                        debug!("Central stream listener shutting down - all channels closed");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn process_stream(
+        mut stream: StreamType,
+        stream_id: usize,
+        accounts: Vec<Pubkey>,
+        update_sender: mpsc::UnboundedSender<SubscriptionUpdate>,
+        subscribed_accounts: Arc<Mutex<HashSet<Pubkey>>>,
+    ) -> StreamResult<()> {
+        debug!("Starting to process stream {stream_id} with {} accounts", accounts.len());
+
+        while let Some(result) = stream.next().await {
+            match result {
+                Ok(update) => {
+                    if let Some((pubkey, slot, account)) = extract_account_update(&update) {
+                        // Check if this account is still subscribed (it might have been removed)
+                        let is_subscribed = subscribed_accounts.lock().await.contains(&pubkey);
+                        if is_subscribed {
+                            let update = SubscriptionUpdate {
+                                pubkey,
+                                slot,
+                                account,
+                            };
+
+                            if let Err(e) = update_sender.send(update) {
+                                error!("Failed to forward update from stream {stream_id}: {e}");
+                                return Err(Box::new(e));
+                            } else {
+                            trace!("Forwarded update for {pubkey} from stream {stream_id}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!("Stream {stream_id} error: {e}");
+                    return Err(e);
+                }
+            }
+        }
+
+        debug!("Stream {stream_id} ended");
+        Ok(())
     }
 
     pub async fn add_sub(&mut self, pubkey: Pubkey) -> Result<()> {
@@ -216,8 +320,21 @@ impl LaserClient {
 
         let new_stream_idx = streams.len();
 
-        // Spawn task to listen to this stream
-        self.spawn_stream_listener(stream, new_stream_idx).await;
+        // Send stream to central listener
+        let stream_boxed = Box::pin(stream.map(|result| {
+            result.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        }));
+
+        self.stream_sender.send(StreamCommand::AddStream {
+            stream: stream_boxed,
+            stream_id: new_stream_idx,
+            accounts: accounts.clone(),
+        }).map_err(|e| {
+            RemoteAccountProviderError::ChainLaserActorSendError(
+                "Failed to send stream to central listener".to_string(),
+                e.to_string(),
+            )
+        })?;
 
         streams.push(stream_info);
         subscribed.insert(pubkey);
@@ -286,55 +403,7 @@ impl LaserClient {
         ))
     }
 
-    async fn spawn_stream_listener<E>(
-        &self,
-        stream: impl futures::Stream<Item = std::result::Result<SubscribeUpdate, E>>
-            + Send
-            + 'static,
-        stream_idx: usize,
-    ) where
-        E: std::error::Error + Send + 'static,
-    {
-        debug!("Spawning listener task for stream {stream_idx}");
 
-        let update_sender = self.update_sender.clone();
-        let subscribed_accounts = Arc::clone(&self.subscribed_accounts);
-
-        tokio::spawn(async move {
-            let mut stream = Box::pin(stream);
-            while let Some(result) = stream.next().await {
-                match result {
-                    Ok(update) => {
-                        if let Some((pubkey, slot, account)) =
-                            extract_account_update(&update)
-                        {
-                            let is_subscribed = subscribed_accounts
-                                .lock()
-                                .await
-                                .contains(&pubkey);
-                            if is_subscribed {
-                                let update = SubscriptionUpdate {
-                                    pubkey,
-                                    slot,
-                                    account,
-                                };
-
-                                if let Err(e) = update_sender.send(update) {
-                                    error!("Failed to forward update from stream {stream_idx}: {e}");
-                                } else {
-                                    trace!("Forwarded update for {pubkey} from stream {stream_idx}");
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!("Stream {stream_idx} error: {e}");
-                    }
-                }
-            }
-            debug!("Stream {stream_idx} listener ended");
-        });
-    }
 }
 
 fn create_subscribe_request(accounts: &[Pubkey]) -> SubscribeRequest {

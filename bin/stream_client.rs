@@ -8,7 +8,7 @@ use laser_test::{
     laser_client_test_utils::*,
 };
 
-const SUBSCRIPTION_THROTTLE_MS: u64 = 10;
+const SUBSCRIPTION_THROTTLE_MS: u64 = 200;
 const TOTAL_ACCOUNTS: usize = 10_000;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 
@@ -22,7 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load and prepare accounts
     let all_pubkeys = load_and_shuffle_accounts(TOTAL_ACCOUNTS)?;
-    let (first_batch, second_batch) = split_into_batches(&all_pubkeys, BATCH_SIZE);
+    let (first_batch, second_batch) =
+        split_into_batches(&all_pubkeys, BATCH_SIZE);
     let (batch_map, tx_map) = create_account_maps(&all_pubkeys, BATCH_SIZE);
 
     // Create LaserClient
