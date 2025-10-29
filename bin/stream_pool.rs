@@ -9,7 +9,7 @@ use log::*;
 const SUBSCRIPTION_THROTTLE_MS: u64 = 20;
 const TOTAL_ACCOUNTS: usize = 10_000;
 const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
-const MAX_STREAMS: usize = 5; // Small limit to trigger consolidation quickly
+const MAX_STREAMS: usize = 60; // Small limit to trigger consolidation quickly
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

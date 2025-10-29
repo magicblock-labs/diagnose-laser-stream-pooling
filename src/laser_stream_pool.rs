@@ -1,4 +1,8 @@
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -105,6 +109,9 @@ enum StreamCommand {
         stream_id: usize,
         accounts: Vec<Pubkey>,
     },
+    RemoveStream {
+        stream_id: usize,
+    },
 }
 
 type StreamType = std::pin::Pin<
@@ -154,6 +161,8 @@ impl LaserStreamPool {
     ) {
         tokio::spawn(async move {
             let mut stream_futures = FuturesUnordered::new();
+            let mut abort_handles: HashMap<usize, tokio::task::AbortHandle> =
+                HashMap::new();
 
             loop {
                 tokio::select! {
@@ -161,20 +170,34 @@ impl LaserStreamPool {
                     Some(command) = command_receiver.recv() => {
                         match command {
                             StreamCommand::AddStream { stream, stream_id, accounts } => {
-                                debug!("Adding stream {stream_id} with {} accounts to central listener", accounts.len());
-                                stream_futures.push(Self::process_stream(stream, stream_id, accounts, update_sender.clone(), subscribed_accounts.clone()));
+                                trace!("Adding stream {stream_id} with {} accounts to central listener", accounts.len());
+                                let task = tokio::spawn(Self::process_stream(stream, stream_id, accounts, update_sender.clone(), subscribed_accounts.clone()));
+                                abort_handles.insert(stream_id, task.abort_handle());
+                                stream_futures.push(task);
+                            }
+                            StreamCommand::RemoveStream { stream_id } => {
+                                trace!("Removing stream {stream_id} from central listener");
+                                if let Some(abort_handle) = abort_handles.remove(&stream_id) {
+                                    abort_handle.abort();
+                                }
                             }
                         }
                     }
 
                     // Process stream updates
-                    Some(result) = stream_futures.next() => {
-                        match result {
-                            Ok(_) => {
-                                debug!("Stream processing completed");
+                    Some(join_result) = stream_futures.next() => {
+                        match join_result {
+                            Ok(stream_result) => {
+                                match stream_result {
+                                    Ok(_) => debug!("Stream processing completed"),
+                                    Err(e) => error!("Stream processing error: {e}"),
+                                }
+                            }
+                            Err(e) if e.is_cancelled() => {
+                                trace!("Stream task was cancelled");
                             }
                             Err(e) => {
-                                error!("Stream processing error: {e}");
+                                error!("Stream task join error: {e}");
                             }
                         }
                     }
@@ -195,7 +218,7 @@ impl LaserStreamPool {
         update_sender: mpsc::UnboundedSender<SubscriptionUpdate>,
         subscribed_accounts: Arc<Mutex<HashSet<Pubkey>>>,
     ) -> StreamResult<()> {
-        debug!(
+        trace!(
             "Starting to process stream {stream_id} with {} accounts",
             accounts.len()
         );
@@ -310,7 +333,7 @@ impl LaserStreamPool {
 
         subscribed.insert(pubkey);
 
-        debug!("Created new stream {new_stream_idx} for account {pubkey} (total streams: {})",
+        trace!("Created new stream {new_stream_idx} for account {pubkey} (total streams: {})",
             streams.len());
         Ok(())
     }
@@ -326,11 +349,17 @@ impl LaserStreamPool {
             subscribed_accounts.len()
         );
 
-        // Collect all subscribed accounts
-        let all_accounts: Vec<Pubkey> =
-            subscribed_accounts.iter().copied().collect();
+        // Collect all subscribed accounts, ensuring deduplication
+        let all_accounts: Vec<Pubkey> = {
+            let mut unique_accounts: HashSet<Pubkey> = HashSet::new();
+            unique_accounts.extend(subscribed_accounts.iter().copied());
+            unique_accounts.into_iter().collect()
+        };
 
-        // Clear all existing streams
+        // Remember old stream count for removal after consolidation
+        let old_stream_count = streams.len();
+
+        // Clear all existing streams (but keep them running)
         for stream in streams.iter_mut() {
             stream.clear_accounts();
         }
@@ -391,6 +420,17 @@ impl LaserStreamPool {
             );
         }
 
+        // Now that all new consolidated streams are active, remove the old ones
+        for stream_id in 0..old_stream_count {
+            self.stream_sender
+                .send(StreamCommand::RemoveStream { stream_id })
+                .map_err(|e| {
+                    LaserStreamPoolError::StreamPoolError(format!(
+                        "Failed to send remove stream command: {e}"
+                    ))
+                })?;
+        }
+
         // Replace old streams with consolidated ones
         *streams = new_streams;
 
@@ -402,7 +442,7 @@ impl LaserStreamPool {
     }
 
     pub async fn remove_sub(&mut self, pubkey: &Pubkey) -> Result<()> {
-        debug!("Removing subscription for account {pubkey}");
+        trace!("Removing subscription for account {pubkey}");
 
         let mut subscribed = self.subscribed_accounts.lock().await;
         if !subscribed.contains(pubkey) {
@@ -412,7 +452,7 @@ impl LaserStreamPool {
         }
 
         subscribed.remove(pubkey);
-        debug!("Removed account {pubkey} from subscribed accounts");
+        trace!("Removed account {pubkey} from subscribed accounts");
         Ok(())
     }
 }
