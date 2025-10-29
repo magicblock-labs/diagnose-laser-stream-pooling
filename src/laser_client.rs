@@ -129,6 +129,8 @@ impl LaserClient {
     }
 
     pub async fn add_sub(&mut self, pubkey: Pubkey) -> Result<()> {
+        trace!("Adding subscription for account {pubkey}");
+
         let mut subscribed = self.subscribed_accounts.lock().await;
         if subscribed.contains(&pubkey) {
             return Err(
@@ -139,12 +141,33 @@ impl LaserClient {
         }
 
         let mut streams = self.streams.lock().await;
+        let stream_count = streams.len();
+
+        trace!(
+            "Checking {stream_count} existing streams for capacity (max per stream: {})",
+            self.config.max_accounts_per_stream
+        );
 
         // Try to find an existing stream with capacity
         for (idx, stream_info) in streams.iter_mut().enumerate() {
-            if stream_info.has_capacity(self.config.max_accounts_per_stream) {
+            let current_count = stream_info.accounts.len();
+            let has_capacity =
+                stream_info.has_capacity(self.config.max_accounts_per_stream);
+
+            trace!(
+                "Stream {idx}: {current_count}/{} accounts ({})",
+                self.config.max_accounts_per_stream,
+                if has_capacity { "has capacity" } else { "full" }
+            );
+
+            if has_capacity {
                 stream_info.add_account(pubkey);
                 subscribed.insert(pubkey);
+
+                trace!("Stream {idx} selected - adding account {pubkey} (now {}/{} accounts)",
+                    stream_info.accounts.len(),
+                    self.config.max_accounts_per_stream
+                );
 
                 // Update the subscription with all accounts on this stream
                 let request = create_subscribe_request(&stream_info.accounts);
@@ -155,12 +178,17 @@ impl LaserClient {
                     )
                 })?;
 
-                debug!("Added account {pubkey} to existing stream {idx}");
+                trace!(
+                    "Updated subscription for stream {idx} with {} accounts",
+                    stream_info.accounts.len()
+                );
                 return Ok(());
             }
         }
 
         // No existing stream has capacity, create a new one
+        debug!("None of the {} existing streams has capacity - creating new stream", stream_count);
+
         let accounts = vec![pubkey];
         let request = create_subscribe_request(&accounts);
         let (stream, handle) =
@@ -169,21 +197,24 @@ impl LaserClient {
         let mut stream_info = StreamInfo::new(handle);
         stream_info.add_account(pubkey);
 
+        let new_stream_idx = streams.len();
+
         // Spawn task to listen to this stream
-        self.spawn_stream_listener(stream, streams.len()).await;
+        self.spawn_stream_listener(stream, new_stream_idx).await;
 
         streams.push(stream_info);
         subscribed.insert(pubkey);
 
         debug!(
-            "Created new stream {} for account {}",
-            streams.len() - 1,
-            pubkey
+            "Created new stream {new_stream_idx} for account {pubkey} (total streams: {})",
+            streams.len()
         );
         Ok(())
     }
 
     pub async fn remove_sub(&mut self, pubkey: &Pubkey) -> Result<()> {
+        debug!("Removing subscription for account {pubkey}");
+
         let mut subscribed = self.subscribed_accounts.lock().await;
         if !subscribed.contains(pubkey) {
             return Err(
@@ -194,14 +225,24 @@ impl LaserClient {
         }
 
         let mut streams = self.streams.lock().await;
+        let stream_count = streams.len();
+
+        debug!(
+            "Searching through {stream_count} streams to find account {pubkey}"
+        );
 
         // Find the stream containing this account
         for (idx, stream_info) in streams.iter_mut().enumerate() {
             if stream_info.remove_account(pubkey) {
                 subscribed.remove(pubkey);
 
+                debug!("Found account {pubkey} in stream {idx} - removed from subscribed accounts");
+
                 // Update the subscription with remaining accounts
                 if !stream_info.accounts.is_empty() {
+                    debug!("Stream {idx} still has {} accounts - updating subscription",
+                        stream_info.accounts.len());
+
                     let request =
                         create_subscribe_request(&stream_info.accounts);
                     stream_info.handle.write(request).await.map_err(|e| {
@@ -210,9 +251,11 @@ impl LaserClient {
                             e.to_string(),
                         )
                     })?;
-                    debug!("Removed account {pubkey} from stream {idx}");
+
+                    debug!("Updated subscription for stream {idx} with {} remaining accounts",
+                        stream_info.accounts.len());
                 } else {
-                    debug!("Stream {idx} now empty after removing {pubkey}");
+                    debug!("Stream {idx} is now empty after removing {pubkey}");
                 }
 
                 return Ok(());
@@ -220,6 +263,7 @@ impl LaserClient {
         }
 
         // Should not reach here as we verified the account exists
+        error!("Account {pubkey} was marked as subscribed but not found in any stream");
         Err(RemoteAccountProviderError::AccountSubscriptionDoesNotExist(
             pubkey.to_string(),
         ))
@@ -234,6 +278,8 @@ impl LaserClient {
     ) where
         E: std::error::Error + Send + 'static,
     {
+        debug!("Spawning listener task for stream {stream_idx}");
+
         let update_sender = self.update_sender.clone();
         let subscribed_accounts = Arc::clone(&self.subscribed_accounts);
 
