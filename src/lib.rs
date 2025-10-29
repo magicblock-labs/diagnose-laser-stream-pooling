@@ -9,6 +9,7 @@ pub const HOME: &str = "Fuf1n4ue9rZ4M3nXUJMo8XPforY7BRjg6vxxXoYJ9qHD";
 pub const DEV_LIST: &str = "83UBXmTNMXG2PEUAUtMtbeSqvAhMWgPPKFCeEoFTRF1Y";
 
 pub mod laser_client;
+pub mod laser_stream_pool;
 
 pub mod laser_client_test_utils;
 
