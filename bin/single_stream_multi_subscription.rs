@@ -34,9 +34,10 @@ const BATCH_SIZE: usize = TOTAL_ACCOUNTS / 2;
 const TIMEOUT_DURATION: Duration = Duration::from_secs(4);
 const TRANSFERS_PER_TX: usize = 10;
 const MAX_ACCOUNTS_PER_STREAM: usize = 2_000;
-const SUBSCRIBE_THROTTLE_MS: u64 = 200;
+const SLEEP_AFTER_SUBS_DURATION: Duration = Duration::from_millis(800);
+const SUBSCRIBE_THROTTLE_MS: u64 = 1;
 const MIN_RENT_EXEMPT_BALANCE: u64 = 890_880;
-const PARALLEL_CHUNK_SIZE: usize = 100;
+const PARALLEL_CHUNK_SIZE: usize = 50;
 
 type TxResult =
     Result<(usize, solana_sdk::signature::Signature), TransactionError>;
@@ -250,6 +251,8 @@ async fn run_phase_one(
 
     info!("Subscribed to {} accounts", first_batch.len());
 
+    tokio::time::sleep(SLEEP_AFTER_SUBS_DURATION).await;
+
     send_and_wait_for_updates(rpc_url, first_batch, batch_map, tx_map, state)
         .await?;
 
@@ -303,6 +306,8 @@ async fn run_phase_two(
         .chain(config.second_batch.iter())
         .copied()
         .collect();
+
+    tokio::time::sleep(SLEEP_AFTER_SUBS_DURATION).await;
 
     send_and_wait_for_updates(
         config.rpc_url,
